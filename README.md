@@ -2,7 +2,7 @@
 
 **Universal, zero-float cross-language benchmark comparison and fail-closed CI regression gate — compiled to a single 574 KB native binary written 100% in [Blood](https://github.com/anomalyco/blood).**
 
-> **Pre-alpha status:** Built and verified on **Blood `0.0.26`**, an early pre-alpha compiler/toolchain. APIs, CLI flags, and baseline JSON schemas may evolve before `1.0.0`.
+> **Pre-alpha status:** Built and verified on **Blood `0.0.28`**, an early pre-alpha compiler/toolchain. APIs, CLI flags, and baseline JSON schemas may evolve before `1.0.0`.
 
 Zero third-party dependencies and zero Python runtime requirements. Runs `blood bench`, Rust, Go, C, Zig, Python, or any script emitting `BENCH <workload> <value> <unit>` lines, computes exact 128-bit integer quantiles (`min`, `p25`, `median`, `p75`, `p95`, `p99`, `max`, `IQR`, `mean`), scaled ratios (`1.13x`), and signed basis-point deltas (`+12.50%`), renders honest Markdown tables with **Methodology & Caveats**, and fails closed on regressions or missing workloads.
 
@@ -42,7 +42,7 @@ Run two benchmark binaries against a saved baseline and exit `1` automatically i
 
 ## Build & Install
 
-Built and verified on **Blood `0.0.26`**:
+Built and verified on **Blood `0.0.28`**:
 
 ```sh
 git clone https://github.com/jackrdye/blood-bench-compare.git
@@ -104,7 +104,7 @@ target rust lines ./target/release/rust_bench
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | CLI: `[.Fs, .Process, .Env, .Stdio]` (zero `.Net`, zero `.Scheduler`; `.Env` is required by Blood `0.0.26` solely to read CLI arguments) · `stats.blood`, `parser.blood`, `report.blood`: **`needs {}`** |
 | **Checks & Lint** | `blood check --all-errors` (`ok: check`) · `blood lint` with `{"lexicon": true}` (**`0` lint findings**) |
