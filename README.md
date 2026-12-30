@@ -1,0 +1,157 @@
+# `blood-bench-compare`
+
+**Universal, zero-float cross-language benchmark comparison and CI regression gate — written 100% in [Blood](https://github.com/anomalyco/blood).**
+
+> **Pre-alpha status:** Built and verified on **Blood `0.0.26`**, an early pre-alpha compiler/toolchain. APIs, CLI flags, and baseline JSON schemas may evolve before `1.0.0`.
+
+`blood-bench-compare` compiles to a single **574 KB** native binary with **zero third-party dependencies** and **zero Python runtime requirements**. It runs benchmark commands across multiple targets (`blood bench`, Rust, Go, C, Zig, Python, or any script emitting `BENCH <workload> <value> <unit>` lines), computes exact integer quantiles (`min`, `p25`, `median`, `p75`, `p95`, `p99`, `max`, `IQR`, `mean`), scaled ratios (`1.13x`), and signed basis-point deltas (`+12.50%`) using **exact 128-bit integer arithmetic** (tenths-of-nanosecond `ns_x10`, zero IEEE-754 floats), prints honest GitHub-flavored Markdown tables with an automatic **Methodology & Caveats** section, and gates local CI runs against saved JSON baselines with optional IQR-overlap noise suppression.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | CLI: `[.Fs, .Process, .Env, .Stdio]` (zero `.Net`, zero `.Scheduler`; `.Env` is required by Blood `0.0.26` solely to read CLI arguments) · `stats.blood`, `parser.blood`, `report.blood`: **`needs {}`** |
+| **Checks & Lint** | `blood check --all-errors` (`ok: check`) · `blood lint` with `{"lexicon": true}` (**`0` lint findings**) |
+| **Test & Sanitizer Matrix** | 6/6 pass across VM (`--engine vm`), Native `-O3` (`--release --engine native`), `--release --guard=underflow`, and `--release --asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,293** structured cases, **81** corpus entries, **1,616** edges) |
+| **Mutation Testing ([`blood-mutants`](https://github.com/jackrdye/blood-mutants))** | **91.60% kill rate** (**360 / 393** killed, **0 unviable**, **0 timeouts**, 46.39s across 4 workers) |
+| **Native `-O3` Benchmarks** | `bench_compute_stats_64`: **1.56 us** · `bench_parse_blood_bench_table`: **1.61 us** · `bench_render_markdown_report`: **863.4 ns** · `bench_json_baseline_roundtrip`: **2.35 us** (1.7–1.8 MiB RSS) |
+| **Live Native CLI E2E** | Verified 574 KB `-O3` binary across `--version`, `--help`, 2-target `--cmd --markdown --save-baseline`, `--baseline --max-regression-pct 10` (exit `0` on pass, exit `1` on +24.95% regression), and live `--config` driving `blood bench` |
+
+## Architecture & Pure Core
+
+- **`stats.blood` (`needs {}`, zero floats):** Exact 128-bit unsigned integer arithmetic (`U128`), `compute_stats` (`SampleStats { count, min_ns, p25_ns, median_ns, p75_ns, p95_ns, p99_ns, max_ns, iqr_ns, mean_ns }`), `ratio_x100` / `ratio_opt_x100`, `delta_bps`, `check_regression` (`Pass`, `Improved`, `Noise`, `Regressed`), `format_ns`, `format_ns_x10`, and `parse_pct_bps`.
+- **`parser.blood` (`needs {}`):** ANSI-safe parser for real Blood `0.0.26` `blood bench` tables (both header-unit tables and inline-unit rows with commas and `ns`/`us`/`µs`/`ms`/`s`), generic `BENCH <workload> <value> <unit>` lines, and declarative `bench.conf` files.
+- **`report.blood` (`needs {}`):** Honest Markdown comparison & regression table renderer with mandatory **Methodology & Caveats**, deterministic UTF-8 JSON serializer (`render_json`), and zero-dependency recursive-descent baseline JSON parser (`parse_baseline_json`).
+- **`runner.blood` + `main.blood` (thin CLI):** Executes warmups and measured runs via `/bin/sh -c` with explicit `timeout_ns`, aggregates multi-run medians, writes JSON/baseline files, and returns deterministic CI exit codes.
+
+## Build & Install
+
+Built and verified on **Blood `0.0.26`**:
+
+```sh
+git clone https://github.com/jackrdye/blood-bench-compare.git
+cd blood-bench-compare
+blood build blood_bench_compare.main --release -o blood-bench-compare
+```
+
+## CLI Quickstart
+
+### 1. Ad-hoc cross-language comparison & baseline capture
+
+Any benchmark harness can participate by printing `BENCH <workload> <value> <unit>` lines (or raw `blood bench` output):
+
+```sh
+./blood-bench-compare \
+  --cmd 'blood=blood bench --samples 10 --min-ms 150' \
+  --cmd 'rust=./target/release/rust_bench' \
+  --reference rust \
+  --runs 5 \
+  --warmup 1 \
+  --caveat 'Both binaries built with -O3; single-threaded on identical fixtures.' \
+  --markdown \
+  --save-baseline bench-baseline.json
+```
+
+### 2. Local CI regression gate against a saved baseline
+
+```sh
+./blood-bench-compare \
+  --cmd 'blood=blood bench --samples 10 --min-ms 150' \
+  --cmd 'rust=./target/release/rust_bench' \
+  --reference rust \
+  --runs 5 \
+  --markdown \
+  --baseline bench-baseline.json \
+  --max-regression-pct 10
+```
+
+Exits `0` when all workloads pass (or stay within overlapping IQR noise) and exits `1` if any workload regresses beyond `+10.00%`.
+
+### 3. Declarative `bench.conf` suite file
+
+```conf
+# bench.conf
+reference rust
+runs 5
+warmup 1
+timeout 120
+caveat Both targets compiled with -O3 on the same host.
+target blood blood blood bench --samples 10 --min-ms 150
+target rust lines ./target/release/rust_bench
+```
+
+```sh
+./blood-bench-compare --config bench.conf --markdown --json report.json
+```
+
+## Example Output
+
+```markdown
+| Workload | blood (median / p95) | rust (median / p95) | blood vs rust |
+| :--- | ---: | ---: | ---: |
+| `decode_order` | 340.0 ns / 340.0 ns | 240.0 ns / 240.0 ns | 1.42x |
+| `wal_roundtrip_100` | 52.30 us / 52.30 us | 49.00 us / 49.00 us | 1.07x |
+
+### Baseline Regression Check (threshold: +10.00%)
+
+| Target | Workload | Baseline (median) | Current (median) | Delta | Verdict |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| blood | `decode_order` | 272.1 ns | 340.0 ns | +24.95% | regressed |
+| blood | `wal_roundtrip_100` | 52.30 us | 52.30 us | 0.00% | pass |
+| rust | `decode_order` | 240.0 ns | 240.0 ns | 0.00% | pass |
+| rust | `wal_roundtrip_100` | 49.00 us | 49.00 us | 0.00% | pass |
+
+### Methodology & Caveats
+
+- **Sampling:** 3 measured run(s) per target after 0 warmup run(s); ratios computed from medians using exact integer arithmetic (tenths-of-nanosecond `ns_x10`, zero IEEE-754 floats).
+- **Reference baseline:** `rust` (`1.00x`; lower ratios are faster, higher ratios are slower).
+- **Caveats:** Cross-language timings are sensitive to CPU frequency scaling, harness overhead, and compiler flags; verify identical workloads and pin CPU conditions before publishing.
+```
+
+## CLI Reference
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--cmd SPEC` | *(none)* | Repeatable target command: `<label>=<command>` or `<label>:<blood\|lines\|auto>=<command>` |
+| `--config PATH` | *(none)* | Load targets, `reference`, `runs`, `warmup`, `timeout`, and `caveat` directives from `PATH` |
+| `--reference LABEL` | *(none)* | Target label used as the `1.00x` reference baseline column |
+| `--runs N` | `3` | Measured runs per target (`>= 1`) |
+| `--warmup W` | `0` | Discarded warmup runs per target before measuring |
+| `--timeout SEC` | `120` | Per-invocation timeout in seconds (`1..=86400`) |
+| `--markdown` | *(auto)* | Render Markdown comparison table and **Methodology & Caveats** |
+| `--json PATH` | *(off)* | Write machine-readable JSON report to `PATH` (or `-` for stdout) |
+| `--save-baseline PATH` | *(off)* | Save JSON report to `PATH` for future `--baseline` checks |
+| `--baseline PATH` | *(off)* | Compare measured medians against saved JSON baseline at `PATH` |
+| `--max-regression-pct PCT` | `10` | Maximum allowed regression percentage before exiting `1` (supports up to 2 decimal places, e.g. `7.5`) |
+| `--no-iqr-noise` | *(off)* | Disable IQR-overlap noise suppression (`count >= 2` overlapping `[p25, p75]` ranges otherwise classify as `noise`) |
+| `--caveat TEXT` | *(none)* | Repeatable explicit caveat appended to **Methodology & Caveats** |
+| `--version` | — | Print version and exit |
+| `-h`, `--help` | — | Print usage help and exit |
+
+## Exit Codes
+
+- `0` — Run succeeded and no workload regressed past `--max-regression-pct`
+- `1` — One or more workloads classified as `regressed` against `--baseline`
+- `2` — Invalid CLI flags, malformed config/baseline file, I/O error, or benchmark command failure/timeout
+
+## Local Verification
+
+```sh
+blood check --all-errors
+blood lint
+blood test --engine vm
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+```
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

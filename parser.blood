@@ -1,0 +1,534 @@
+namespace blood_bench_compare
+
+/// Supported benchmark stdout output formats.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Auto
+    Blood
+    Lines
+}
+
+/// Parses `"auto"`, `"blood"`, or `"lines"` (case-insensitive ASCII).
+pub fn parse_output_format(raw: str) -> OutputFormat fails { Error } {
+    let s: str = ascii_lower(raw.trim())
+    if s == "auto" {
+        return OutputFormat.Auto
+    }
+    if s == "blood" {
+        return OutputFormat.Blood
+    }
+    if s == "lines" {
+        return OutputFormat.Lines
+    }
+    fail Error.InvalidInput("unknown format '$raw' (expected auto, blood, or lines)")
+}
+
+/// A single parsed benchmark measurement in exact tenths-of-nanosecond (`ns_x10`).
+@derive(Eq, Show)
+pub struct BenchSample {
+    pub workload: str
+    pub median_ns_x10: u64
+    pub p95_ns_x10: Option<u64>
+}
+
+/// A target benchmark command specification.
+@derive(Eq, Show)
+pub struct TargetSpec {
+    pub label: str
+    pub format: OutputFormat
+    pub command: str
+}
+
+/// Parsed declarative suite configuration (`bench.conf`).
+@derive(Eq, Show)
+pub struct SuiteConfig {
+    pub targets: Vec<TargetSpec>
+    pub reference: Option<str>
+    pub runs: Option<u64>
+    pub warmup: Option<u64>
+    pub timeout_secs: Option<u64>
+    pub caveats: Vec<str>
+}
+
+// ============================================================================
+// Pure ASCII & Line Utilities
+// ============================================================================
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? s.clone()
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let b: [u8] = s
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '\n' {
+            let end: u64 = if i > start && b[i - 1] == '\r' { i - 1 } else { i }
+            lines.push(s[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < b.len() {
+        let end: u64 = if b[b.len() - 1] == '\r' { b.len() - 1 } else { b.len() }
+        lines.push(s[start..end].clone())
+    }
+    lines
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let toks: Vec<str> = []
+    let b: [u8] = s
+    let in_tok: bool = false
+    let start: u64 = 0
+    for i in 0..b.len() {
+        let is_ws: bool = b[i] == ' ' || b[i] == '\t' || b[i] == '\r'
+        if is_ws {
+            if in_tok {
+                toks.push(s[start..i].clone())
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok {
+        toks.push(s[start..b.len()].clone())
+    }
+    toks
+}
+
+/// Strips ANSI CSI escape sequences (`ESC [ ... final_byte`) from captured command output.
+pub fn strip_ansi(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let state: u8 = 0u8 // 0 = normal, 1 = saw ESC, 2 = inside CSI
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if state == 0u8 {
+            if c == 27u8 {
+                state = 1u8
+            } else {
+                out.push_byte(c)
+            }
+        } else if state == 1u8 {
+            if c == '[' {
+                state = 2u8
+            } else {
+                out.push_byte(27u8)
+                out.push_byte(c)
+                state = 0u8
+            }
+        } else {
+            if c >= 0x40u8 && c <= 0x7Eu8 {
+                state = 0u8
+            }
+        }
+    }
+    if state == 1u8 {
+        out.push_byte(27u8)
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? s.clone()
+}
+
+priv fn contains_substr(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.is_empty() {
+        return true
+    }
+    if nb.len() > hb.len() {
+        return false
+    }
+    let limit: u64 = hb.len() - nb.len() + 1
+    for i in 0..limit {
+        let matched: bool = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Exact Duration Unit Parser -> `ns_x10` (tenths of a nanosecond)
+// ============================================================================
+
+/// Returns unit multiplier in `ns_x10` per unit, or `.None` if `unit_str` is not a recognized duration unit.
+priv fn unit_scale_ns_x10(unit_str: str) -> Option<u64> {
+    let u: str = unit_str.trim()
+    if u == "ns" || u == "ns/iter" {
+        return .Some(10)
+    }
+    if u == "us" || u == "us/iter" || u == "µs" || u == "µs/iter" || u == "μs" || u == "μs/iter" {
+        return .Some(10_000)
+    }
+    if u == "ms" || u == "ms/iter" {
+        return .Some(10_000_000)
+    }
+    if u == "s" || u == "s/iter" {
+        return .Some(10_000_000_000)
+    }
+    .None
+}
+
+/// Parses a formatted non-negative duration (e.g. `"272.1"` + `"ns/iter"`, `"11,565"` + `"ns/iter"`,
+/// `"2.84"` + `"us"`, `"1.25"` + `"s"`) into exact tenths-of-nanosecond (`ns_x10`).
+pub fn parse_duration_ns_x10(value_str: str, unit_str: str) -> u64 fails { Error } {
+    let scale: u64 = match unit_scale_ns_x10(unit_str) {
+        .Some(s) => s
+        .None => fail Error.InvalidInput("unrecognized duration unit: '$unit_str'")
+    }
+    let trimmed: str = value_str.trim()
+    let b: [u8] = trimmed
+    let whole_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let frac_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12)
+    let seen_dot: bool = false
+    let prev_comma: bool = false
+    let whole_digits: u64 = 0
+    let frac_digits: u64 = 0
+
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == ',' {
+            if seen_dot || whole_digits == 0 || prev_comma {
+                fail Error.InvalidInput("malformed comma in duration: '$value_str'")
+            }
+            prev_comma = true
+        } else if c == '.' {
+            if seen_dot || prev_comma {
+                fail Error.InvalidInput("malformed decimal in duration: '$value_str'")
+            }
+            seen_dot = true
+        } else if c >= '0' && c <= '9' {
+            prev_comma = false
+            if !seen_dot {
+                whole_buf.push_byte(c)
+                whole_digits += 1
+            } else {
+                frac_digits += 1
+                if frac_digits <= 11 {
+                    frac_buf.push_byte(c)
+                }
+            }
+        } else {
+            fail Error.InvalidInput("invalid character in duration: '$value_str'")
+        }
+    }
+
+    if prev_comma || whole_digits == 0 || (seen_dot && frac_digits == 0) {
+        fail Error.InvalidInput("malformed duration value: '$value_str'")
+    }
+
+    let whole_s: str = std.text.from_utf8(std.bytes.Bytes.into_vec(move whole_buf)) ?? ""
+    let whole: u64 = std.num.parse_u64(whole_s) catch {
+        _ => fail Error.InvalidInput("duration integer part overflow: '$value_str'")
+    }
+    let total: U128 = u128_mul_u64(whole, scale)
+
+    let frac_s: str = std.text.from_utf8(std.bytes.Bytes.into_vec(move frac_buf)) ?? ""
+    if !frac_s.is_empty() {
+        let frac_num: u64 = std.num.parse_u64(frac_s) catch {
+            _ => fail Error.InvalidInput("duration fractional part overflow: '$value_str'")
+        }
+        let denom: u64 = 1
+        for _ in 0..frac_s.len() {
+            denom = denom * 10
+        }
+        let frac_scaled: u64 = u128_div_round_u64(u128_mul_u64(frac_num, scale), denom)
+        total = u128_add_u64(total, frac_scaled)
+    }
+
+    if total.hi > 0 {
+        fail Error.InvalidInput("duration overflows u64 ns_x10: '$value_str $unit_str'")
+    }
+    total.lo
+}
+
+// ============================================================================
+// Blood `blood bench` & Generic `BENCH ...` Output Parsers
+// ============================================================================
+
+priv fn is_divider_line(trimmed: str) -> bool {
+    let b: [u8] = trimmed
+    if b.len() < 3 {
+        return false
+    }
+    for i in 0..b.len() {
+        if b[i] != '-' && b[i] != '=' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn detect_header_unit(line: str) -> Option<str> {
+    if !contains_substr(line, "median") {
+        return .None
+    }
+    if contains_substr(line, "ns/iter") {
+        return .Some("ns/iter")
+    }
+    if contains_substr(line, "us/iter") || contains_substr(line, "µs/iter") || contains_substr(line, "μs/iter") {
+        return .Some("us/iter")
+    }
+    if contains_substr(line, "ms/iter") {
+        return .Some("ms/iter")
+    }
+    if contains_substr(line, "s/iter") {
+        return .Some("s/iter")
+    }
+    .None
+}
+
+/// Parses real `blood bench` table output into `BenchSample` entries.
+///
+/// Supports both:
+/// - Inline per-row units (`blood_fix.bench_decode   272.1 ns/iter   285.6 ns/iter   1.7 MiB`,
+///   `11,565 ns/iter`, `2.84 us/iter`, `2.84 µs/iter`, `1.25 ms/iter`, `0.5 s/iter`)
+/// - Header-unit tables emitted by Blood `0.0.26` (`name   median ns/iter  p95 ns/iter  peak RSS`
+///   followed by `pkg.bench_foo   0.53   0.57   1.7 MiB`).
+pub fn parse_blood_bench_output(stdout: str) -> Vec<BenchSample> {
+    let out: Vec<BenchSample> = []
+    let clean: str = strip_ansi(stdout)
+    let lines: Vec<str> = split_lines(clean)
+    let header_unit: Option<str> = .None
+
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() || is_divider_line(trimmed) {
+            continue
+        }
+        match detect_header_unit(trimmed) {
+            .Some(u) => {
+                header_unit = .Some(u)
+                continue
+            }
+            .None => {}
+        }
+        if trimmed.starts_with("bench:") {
+            continue
+        }
+        let toks: Vec<str> = split_ws(trimmed)
+        if toks.len() < 2 {
+            continue
+        }
+        let name: str = toks[0]
+        if name == "BENCH" {
+            continue
+        }
+
+        // Case 1: inline unit (`<name> <val> <unit> [<p95_val> <p95_unit>] ...`)
+        if toks.len() >= 3 && unit_scale_ns_x10(toks[2]).is_some() {
+            match try parse_duration_ns_x10(toks[1], toks[2]) {
+                .Ok(med) => {
+                    let p95: Option<u64> = if toks.len() >= 5 && unit_scale_ns_x10(toks[4]).is_some() {
+                        match try parse_duration_ns_x10(toks[3], toks[4]) {
+                            .Ok(v) => .Some(v)
+                            .Err(_) => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    out.push(BenchSample {
+                        workload: name.clone(),
+                        median_ns_x10: med,
+                        p95_ns_x10: p95,
+                    })
+                }
+                .Err(_) => {}
+            }
+            continue
+        }
+
+        // Case 2: header-derived unit (`<name> <val> [<p95_val>] ...`)
+        match header_unit {
+            .Some(u) => {
+                match try parse_duration_ns_x10(toks[1], u) {
+                    .Ok(med) => {
+                        let p95: Option<u64> = if toks.len() >= 3 {
+                            match try parse_duration_ns_x10(toks[2], u) {
+                                .Ok(v) => .Some(v)
+                                .Err(_) => .None
+                            }
+                        } else {
+                            .None
+                        }
+                        out.push(BenchSample {
+                            workload: name.clone(),
+                            median_ns_x10: med,
+                            p95_ns_x10: p95,
+                        })
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Parses generic cross-language benchmark lines of the form:
+/// `BENCH <workload> <value> <unit>` (and optional trailing `<p95_value> <p95_unit>`).
+pub fn parse_bench_lines(stdout: str) -> Vec<BenchSample> {
+    let out: Vec<BenchSample> = []
+    let clean: str = strip_ansi(stdout)
+    let lines: Vec<str> = split_lines(clean)
+    for line in lines {
+        let toks: Vec<str> = split_ws(line)
+        if toks.len() < 4 || toks[0] != "BENCH" {
+            continue
+        }
+        match try parse_duration_ns_x10(toks[2], toks[3]) {
+            .Ok(med) => {
+                let p95: Option<u64> = if toks.len() >= 6 && unit_scale_ns_x10(toks[5]).is_some() {
+                    match try parse_duration_ns_x10(toks[4], toks[5]) {
+                        .Ok(v) => .Some(v)
+                        .Err(_) => .None
+                    }
+                } else {
+                    .None
+                }
+                out.push(BenchSample {
+                    workload: toks[1].clone(),
+                    median_ns_x10: med,
+                    p95_ns_x10: p95,
+                })
+            }
+            .Err(_) => {}
+        }
+    }
+    out
+}
+
+/// Dispatches stdout parsing according to `fmt` (`Auto` tries `BENCH ...` lines first, then `blood bench`).
+pub fn parse_bench_output(stdout: str, fmt: OutputFormat) -> Vec<BenchSample> {
+    match fmt {
+        .Lines => parse_bench_lines(stdout)
+        .Blood => parse_blood_bench_output(stdout)
+        .Auto => {
+            let line_samples: Vec<BenchSample> = parse_bench_lines(stdout)
+            if !line_samples.is_empty() {
+                return line_samples
+            }
+            parse_blood_bench_output(stdout)
+        }
+    }
+}
+
+// ============================================================================
+// Declarative Line-Based Suite Config Parser (`bench.conf`)
+// ============================================================================
+
+/// Splits `s` into `(first_word, trimmed_rest)` preserving internal spaces in `rest`.
+priv fn split_first_word(s: str) -> (str, str) {
+    let trimmed: str = s.trim()
+    let b: [u8] = trimmed
+    let i: u64 = 0
+    while i < b.len() && b[i] != ' ' && b[i] != '\t' {
+        i += 1
+    }
+    let head: str = trimmed[0..i].clone()
+    let tail: str = trimmed[i..b.len()].trim()
+    (head, tail)
+}
+
+/// Parses a line-based `bench.conf` suite configuration.
+///
+/// Supported directives:
+/// - `target <label> <format: blood|lines|auto> <command...>`
+/// - `reference <label>`
+/// - `runs <N>`
+/// - `warmup <W>`
+/// - `timeout <SEC>`
+/// - `caveat <text>`
+pub fn parse_suite_config(text: str) -> SuiteConfig fails { Error } {
+    let cfg: SuiteConfig = SuiteConfig {
+        targets: [],
+        reference: .None,
+        runs: .None,
+        warmup: .None,
+        timeout_secs: .None,
+        caveats: [],
+    }
+
+    let lines: Vec<str> = split_lines(text)
+    for idx in 0..lines.len() {
+        let line_no: u64 = idx + 1
+        let trimmed: str = lines[idx].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let (key, rest) = split_first_word(trimmed)
+        if key == "target" {
+            let (label, after_label) = split_first_word(rest)
+            let (fmt_s, cmd) = split_first_word(after_label)
+            if label.is_empty() || fmt_s.is_empty() || cmd.is_empty() {
+                fail Error.InvalidInput("config line $line_no: expected 'target <label> <blood|lines|auto> <command>'")
+            }
+            for existing in cfg.targets {
+                if existing.label == label {
+                    fail Error.InvalidInput("config line $line_no: duplicate target label '$label'")
+                }
+            }
+            let fmt: OutputFormat = parse_output_format(fmt_s)?
+            cfg.targets.push(TargetSpec {
+                label,
+                format: fmt,
+                command: cmd,
+            })
+        } else if key == "reference" {
+            if rest.is_empty() {
+                fail Error.InvalidInput("config line $line_no: missing label for 'reference'")
+            }
+            cfg.reference = .Some(rest)
+        } else if key == "runs" {
+            let r: u64 = std.num.parse_u64(rest) catch {
+                _ => fail Error.InvalidInput("config line $line_no: invalid 'runs' integer '$rest'")
+            }
+            if r == 0 {
+                fail Error.InvalidInput("config line $line_no: 'runs' must be >= 1")
+            }
+            cfg.runs = .Some(r)
+        } else if key == "warmup" {
+            let w: u64 = std.num.parse_u64(rest) catch {
+                _ => fail Error.InvalidInput("config line $line_no: invalid 'warmup' integer '$rest'")
+            }
+            cfg.warmup = .Some(w)
+        } else if key == "timeout" {
+            let t: u64 = std.num.parse_u64(rest) catch {
+                _ => fail Error.InvalidInput("config line $line_no: invalid 'timeout' integer '$rest'")
+            }
+            if t == 0 || t > 86_400 {
+                fail Error.InvalidInput("config line $line_no: 'timeout' must be in 1..=86400 seconds")
+            }
+            cfg.timeout_secs = .Some(t)
+        } else if key == "caveat" {
+            if rest.is_empty() {
+                fail Error.InvalidInput("config line $line_no: empty 'caveat' text")
+            }
+            cfg.caveats.push(rest)
+        } else {
+            fail Error.InvalidInput("config line $line_no: unknown directive '$key'")
+        }
+    }
+    cfg
+}

@@ -1,0 +1,848 @@
+namespace blood_bench_compare
+
+/// Aggregated statistics for a single workload within a target.
+/// All `SampleStats` values are stored in exact `ns_x10` (tenths of a nanosecond).
+@derive(Eq, Show)
+pub struct WorkloadResult {
+    pub workload: str
+    pub stats: SampleStats
+}
+
+/// Aggregated results for a single benchmark target (e.g. `"blood"`, `"rust"`).
+@derive(Eq, Show)
+pub struct TargetSummary {
+    pub label: str
+    pub workloads: Vec<WorkloadResult>
+}
+
+/// Regression verdict comparing a workload against a saved baseline.
+@derive(Eq, Show)
+pub struct RegressionItem {
+    pub target: str
+    pub workload: str
+    pub baseline_median_ns_x10: u64
+    pub current_median_ns_x10: u64
+    pub delta_bps: Option<i64>
+    pub verdict: RegressionVerdict
+}
+
+/// Complete cross-target comparison and optional baseline regression report.
+@derive(Eq, Show)
+pub struct ComparisonReport {
+    pub reference: Option<str>
+    pub runs: u64
+    pub warmup: u64
+    pub targets: Vec<TargetSummary>
+    pub caveats: Vec<str>
+    pub regressions: Vec<RegressionItem>
+    pub max_regression_bps: Option<u64>
+}
+
+priv fn find_target(targets: [TargetSummary], label: str) -> Option<u64> {
+    for i in 0..targets.len() {
+        if targets[i].label == label {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_workload(workloads: [WorkloadResult], name: str) -> Option<u64> {
+    for i in 0..workloads.len() {
+        if workloads[i].workload == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Evaluates every matching `(target, workload)` pair in `current` against `baseline`.
+pub fn evaluate_regressions(
+    current: [TargetSummary],
+    baseline: [TargetSummary],
+    max_regression_bps: u64,
+    check_iqr_overlap: bool,
+) -> Vec<RegressionItem> {
+    let items: Vec<RegressionItem> = []
+    for cur_t in current {
+        let base_t_idx: Option<u64> = find_target(baseline, cur_t.label)
+        match base_t_idx {
+            .None => continue
+            .Some(bi) => {
+                let base_t: TargetSummary = baseline[bi]
+                for cur_w in cur_t.workloads {
+                    match find_workload(base_t.workloads, cur_w.workload) {
+                        .None => continue
+                        .Some(wi) => {
+                            let base_w: WorkloadResult = base_t.workloads[wi]
+                            let verdict: RegressionVerdict = check_regression(
+                                cur_w.stats,
+                                base_w.stats,
+                                max_regression_bps,
+                                check_iqr_overlap,
+                            )
+                            let dbps: Option<i64> = delta_bps(cur_w.stats.median_ns, base_w.stats.median_ns)
+                            items.push(RegressionItem {
+                                target: cur_t.label.clone(),
+                                workload: cur_w.workload.clone(),
+                                baseline_median_ns_x10: base_w.stats.median_ns,
+                                current_median_ns_x10: cur_w.stats.median_ns,
+                                delta_bps: dbps,
+                                verdict,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+/// Returns `true` if any item in `items` has verdict `RegressionVerdict.Regressed`.
+pub fn has_regressions(items: [RegressionItem]) -> bool {
+    for it in items {
+        if it.verdict == RegressionVerdict.Regressed {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a `ComparisonReport` and evaluates regressions when `baseline` is provided.
+pub fn build_comparison_report(
+    reference: Option<str>,
+    runs: u64,
+    warmup: u64,
+    targets: Vec<TargetSummary>,
+    caveats: Vec<str>,
+    baseline: Option<Vec<TargetSummary>>,
+    max_regression_bps: u64,
+    check_iqr_overlap: bool,
+) -> ComparisonReport {
+    let regressions: Vec<RegressionItem> = match baseline {
+        .Some(b) => evaluate_regressions(targets, b, max_regression_bps, check_iqr_overlap)
+        .None => []
+    }
+    let max_bps: Option<u64> = match baseline {
+        .Some(_) => .Some(max_regression_bps)
+        .None => .None
+    }
+    ComparisonReport {
+        reference: reference.clone(),
+        runs,
+        warmup,
+        targets: targets.clone(),
+        caveats: caveats.clone(),
+        regressions,
+        max_regression_bps: max_bps,
+    }
+}
+
+// ============================================================================
+// Honest Markdown Table + Methodology & Caveats Renderer
+// ============================================================================
+
+priv fn collect_all_workloads(targets: [TargetSummary]) -> Vec<str> {
+    let names: Vec<str> = []
+    for t in targets {
+        for w in t.workloads {
+            let seen: bool = for existing in names {
+                if existing == w.workload {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !seen {
+                names.push(w.workload.clone())
+            }
+        }
+    }
+    names
+}
+
+/// Renders an honest GitHub-flavored Markdown comparison table with median, p95,
+/// exact integer ratio vs reference target, optional regression table, and an explicit
+/// **Methodology & Caveats** section.
+pub fn render_markdown_table(rep: ComparisonReport) -> str {
+    let out: str = ""
+    let workloads: Vec<str> = collect_all_workloads(rep.targets)
+
+    let ref_idx: Option<u64> = match rep.reference {
+        .Some(r) => find_target(rep.targets, r)
+        .None => .None
+    }
+    let ref_label: str = match ref_idx {
+        .Some(i) => rep.targets[i].label.clone()
+        .None => ""
+    }
+
+    // Header row
+    out.push("| Workload |")
+    for t in rep.targets {
+        out.push(" ${t.label} (median / p95) |")
+    }
+    match ref_idx {
+        .Some(ri) => {
+            for i in 0..rep.targets.len() {
+                if i != ri {
+                    out.push(" ${rep.targets[i].label} vs $ref_label |")
+                }
+            }
+        }
+        .None => {}
+    }
+    out.push("\n")
+
+    // Alignment row
+    out.push("| :--- |")
+    for _ in rep.targets {
+        out.push(" ---: |")
+    }
+    match ref_idx {
+        .Some(ri) => {
+            for i in 0..rep.targets.len() {
+                if i != ri {
+                    out.push(" ---: |")
+                }
+            }
+        }
+        .None => {}
+    }
+    out.push("\n")
+
+    // Data rows
+    for wl in workloads {
+        out.push("| `$wl` |")
+        let ref_median: Option<u64> = match ref_idx {
+            .Some(ri) => {
+                match find_workload(rep.targets[ri].workloads, wl) {
+                    .Some(wi) => .Some(rep.targets[ri].workloads[wi].stats.median_ns)
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+        for t in rep.targets {
+            match find_workload(t.workloads, wl) {
+                .Some(wi) => {
+                    let st: SampleStats = t.workloads[wi].stats
+                    out.push(" ${format_ns_x10(st.median_ns)} / ${format_ns_x10(st.p95_ns)} |")
+                }
+                .None => out.push(" — |")
+            }
+        }
+        match ref_idx {
+            .Some(ri) => {
+                for i in 0..rep.targets.len() {
+                    if i != ri {
+                        match (find_workload(rep.targets[i].workloads, wl), ref_median) {
+                            (.Some(wi), .Some(rm)) => {
+                                let cur_med: u64 = rep.targets[i].workloads[wi].stats.median_ns
+                                out.push(" ${format_opt_ratio(ratio_opt_x100(cur_med, rm))} |")
+                            }
+                            _ => out.push(" — |")
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        out.push("\n")
+    }
+
+    // Optional baseline regression check table
+    if !rep.regressions.is_empty() {
+        out.push("\n### Baseline Regression Check")
+        match rep.max_regression_bps {
+            .Some(bps) => {
+                let whole: u64 = bps / 100
+                let frac: u64 = bps % 100
+                if frac < 10 {
+                    out.push(" (threshold: +$whole.0$frac%)")
+                } else {
+                    out.push(" (threshold: +$whole.$frac%)")
+                }
+            }
+            .None => {}
+        }
+        out.push("\n\n")
+        out.push("| Target | Workload | Baseline (median) | Current (median) | Delta | Verdict |\n")
+        out.push("| :--- | :--- | ---: | ---: | ---: | :--- |\n")
+        for r in rep.regressions {
+            out.push("| ${r.target} | `${r.workload}` | ${format_ns_x10(r.baseline_median_ns_x10)} | ${format_ns_x10(r.current_median_ns_x10)} | ${format_delta_bps(r.delta_bps)} | ${verdict_name(r.verdict)} |\n")
+        }
+    }
+
+    // Mandatory Methodology & Caveats section
+    out.push("\n### Methodology & Caveats\n\n")
+    out.push("- **Sampling:** ${rep.runs} measured run(s) per target after ${rep.warmup} warmup run(s); ratios computed from medians using exact integer arithmetic (tenths-of-nanosecond `ns_x10`, zero IEEE-754 floats).\n")
+    match ref_idx {
+        .Some(_) => out.push("- **Reference baseline:** `$ref_label` (`1.00x`; lower ratios are faster, higher ratios are slower).\n")
+        .None => {}
+    }
+    if rep.caveats.is_empty() {
+        out.push("- **Caveats:** Cross-language timings are sensitive to CPU frequency scaling, harness overhead, and compiler flags; verify identical workloads and pin CPU conditions before publishing.\n")
+    } else {
+        for c in rep.caveats {
+            out.push("- **Caveat:** $c\n")
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Deterministic JSON Serializer (Zero Floats, Exact UTF-8 Escaping)
+// ============================================================================
+
+priv fn push_json_str(mut out: str, s: str) {
+    let b: [u8] = s
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 8)
+    buf.push_byte('"')
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '"' {
+            buf.push_byte('\\')
+            buf.push_byte('"')
+        } else if c == '\\' {
+            buf.push_byte('\\')
+            buf.push_byte('\\')
+        } else if c == '\n' {
+            buf.push_byte('\\')
+            buf.push_byte('n')
+        } else if c == '\r' {
+            buf.push_byte('\\')
+            buf.push_byte('r')
+        } else if c == '\t' {
+            buf.push_byte('\\')
+            buf.push_byte('t')
+        } else if c < 0x20u8 {
+            buf.push_byte('\\')
+            buf.push_byte('u')
+            buf.push_byte('0')
+            buf.push_byte('0')
+            buf.push_byte(hex[(c >> 4).to_u64()])
+            buf.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    buf.push_byte('"')
+    out.push(std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) ?? "\"\"")
+}
+
+/// Serializes `ComparisonReport` as deterministic pretty-printed JSON (also used as baseline format).
+pub fn render_json(rep: ComparisonReport) -> str {
+    let out: str = "{\n"
+    out.push("  \"tool\": \"blood-bench-compare\",\n")
+    out.push("  \"version\": ")
+    push_json_str(mut out, VERSION)
+    out.push(",\n  \"reference\": ")
+    match rep.reference {
+        .Some(r) => push_json_str(mut out, r)
+        .None => out.push("null")
+    }
+    out.push(",\n  \"runs\": ${rep.runs},\n")
+    out.push("  \"warmup\": ${rep.warmup},\n")
+    out.push("  \"caveats\": [")
+    if !rep.caveats.is_empty() {
+        out.push("\n")
+        for i in 0..rep.caveats.len() {
+            out.push("    ")
+            push_json_str(mut out, rep.caveats[i])
+            if i + 1 < rep.caveats.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ")
+    }
+    out.push("],\n  \"targets\": [")
+    if !rep.targets.is_empty() {
+        out.push("\n")
+        for ti in 0..rep.targets.len() {
+            let t: TargetSummary = rep.targets[ti]
+            out.push("    {\n")
+            out.push("      \"label\": ")
+            push_json_str(mut out, t.label)
+            out.push(",\n      \"workloads\": [")
+            if !t.workloads.is_empty() {
+                out.push("\n")
+                for wi in 0..t.workloads.len() {
+                    let w: WorkloadResult = t.workloads[wi]
+                    let s: SampleStats = w.stats
+                    out.push("        {\n")
+                    out.push("          \"workload\": ")
+                    push_json_str(mut out, w.workload)
+                    out.push(",\n          \"count\": ${s.count},\n")
+                    out.push("          \"min_ns_x10\": ${s.min_ns},\n")
+                    out.push("          \"p25_ns_x10\": ${s.p25_ns},\n")
+                    out.push("          \"median_ns_x10\": ${s.median_ns},\n")
+                    out.push("          \"p75_ns_x10\": ${s.p75_ns},\n")
+                    out.push("          \"p95_ns_x10\": ${s.p95_ns},\n")
+                    out.push("          \"p99_ns_x10\": ${s.p99_ns},\n")
+                    out.push("          \"max_ns_x10\": ${s.max_ns},\n")
+                    out.push("          \"iqr_ns_x10\": ${s.iqr_ns},\n")
+                    out.push("          \"mean_ns_x10\": ${s.mean_ns},\n")
+                    out.push("          \"median_human\": ")
+                    push_json_str(mut out, format_ns_x10(s.median_ns))
+                    out.push(",\n          \"p95_human\": ")
+                    push_json_str(mut out, format_ns_x10(s.p95_ns))
+                    out.push(",\n          \"iqr_human\": ")
+                    push_json_str(mut out, format_ns((s.iqr_ns + 5) / 10))
+                    out.push("\n        }")
+                    if wi + 1 < t.workloads.len() {
+                        out.push(",")
+                    }
+                    out.push("\n")
+                }
+                out.push("      ")
+            }
+            out.push("]\n    }")
+            if ti + 1 < rep.targets.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ")
+    }
+    out.push("],\n  \"regressions\": [")
+    if !rep.regressions.is_empty() {
+        out.push("\n")
+        for ri in 0..rep.regressions.len() {
+            let r: RegressionItem = rep.regressions[ri]
+            out.push("    {\n")
+            out.push("      \"target\": ")
+            push_json_str(mut out, r.target)
+            out.push(",\n      \"workload\": ")
+            push_json_str(mut out, r.workload)
+            out.push(",\n      \"baseline_median_ns_x10\": ${r.baseline_median_ns_x10},\n")
+            out.push("      \"current_median_ns_x10\": ${r.current_median_ns_x10},\n")
+            out.push("      \"delta_bps\": ")
+            match r.delta_bps {
+                .Some(v) => out.push("$v")
+                .None => out.push("null")
+            }
+            out.push(",\n      \"verdict\": ")
+            push_json_str(mut out, verdict_name(r.verdict))
+            out.push("\n    }")
+            if ri + 1 < rep.regressions.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ")
+    }
+    out.push("]\n}\n")
+    out
+}
+
+// ============================================================================
+// Pure Zero-Dependency Baseline JSON Parser
+// ============================================================================
+
+priv struct JsonCursor {
+    src: str
+    pos: u64
+}
+
+priv fn json_skip_ws(mut c: JsonCursor) {
+    let b: [u8] = c.src
+    while c.pos < b.len() {
+        let ch: u8 = b[c.pos]
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            c.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn json_peek(c: JsonCursor) -> Option<u8> {
+    let b: [u8] = c.src
+    if c.pos < b.len() {
+        .Some(b[c.pos])
+    } else {
+        .None
+    }
+}
+
+priv fn json_expect(mut c: JsonCursor, expected: u8) fails { Error } {
+    json_skip_ws(mut c)
+    let b: [u8] = c.src
+    if c.pos >= b.len() || b[c.pos] != expected {
+        fail Error.InvalidInput("invalid baseline JSON at byte ${c.pos}")
+    }
+    c.pos += 1
+}
+
+priv fn hex_digit_val(ch: u8) -> Option<u64> {
+    if ch >= '0' && ch <= '9' {
+        return .Some((ch - '0').to_u64())
+    }
+    if ch >= 'a' && ch <= 'f' {
+        return .Some((ch - 'a').to_u64() + 10)
+    }
+    if ch >= 'A' && ch <= 'F' {
+        return .Some((ch - 'A').to_u64() + 10)
+    }
+    .None
+}
+
+priv fn json_read_string(mut c: JsonCursor) -> str fails { Error } {
+    json_expect(mut c, '"')?
+    let b: [u8] = c.src
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    while c.pos < b.len() {
+        let ch: u8 = b[c.pos]
+        c.pos += 1
+        if ch == '"' {
+            return std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
+                _ => fail Error.InvalidInput("invalid UTF-8 in baseline JSON string")
+            }
+        }
+        if ch == '\\' {
+            if c.pos >= b.len() {
+                fail Error.InvalidInput("unterminated escape in baseline JSON string")
+            }
+            let esc: u8 = b[c.pos]
+            c.pos += 1
+            if esc == '"' || esc == '\\' || esc == '/' {
+                out.push_byte(esc)
+            } else if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == 't' {
+                out.push_byte('\t')
+            } else if esc == 'b' {
+                out.push_byte(8u8)
+            } else if esc == 'f' {
+                out.push_byte(12u8)
+            } else if esc == 'u' {
+                if c.pos + 4 > b.len() {
+                    fail Error.InvalidInput("truncated \\uXXXX escape in baseline JSON")
+                }
+                let cp: u64 = 0
+                for k in 0..4 {
+                    match hex_digit_val(b[c.pos + k]) {
+                        .Some(d) => { cp = (cp << 4) | d }
+                        .None => fail Error.InvalidInput("invalid hex digit in \\uXXXX escape")
+                    }
+                }
+                c.pos += 4
+                if cp < 0x80 {
+                    out.push_byte(cp.to_u8())
+                } else if cp < 0x800 {
+                    out.push_byte((0xC0 | (cp >> 6)).to_u8())
+                    out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+                } else {
+                    out.push_byte((0xE0 | (cp >> 12)).to_u8())
+                    out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                    out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+                }
+            } else {
+                fail Error.InvalidInput("unknown escape sequence in baseline JSON")
+            }
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    fail Error.InvalidInput("unterminated string in baseline JSON")
+}
+
+priv fn json_read_u64(mut c: JsonCursor) -> u64 fails { Error } {
+    json_skip_ws(mut c)
+    let b: [u8] = c.src
+    let start: u64 = c.pos
+    while c.pos < b.len() && b[c.pos] >= '0' && b[c.pos] <= '9' {
+        c.pos += 1
+    }
+    if c.pos == start {
+        fail Error.InvalidInput("expected unsigned integer in baseline JSON at byte ${c.pos}")
+    }
+    std.num.parse_u64(c.src[start..c.pos]) catch {
+        _ => fail Error.InvalidInput("integer overflow in baseline JSON")
+    }
+}
+
+priv fn json_skip_value(mut c: JsonCursor, depth: u64) fails { Error } {
+    if depth > 32 {
+        fail Error.InvalidInput("baseline JSON nesting depth exceeded")
+    }
+    json_skip_ws(mut c)
+    match json_peek(c) {
+        .None => fail Error.InvalidInput("unexpected end of baseline JSON")
+        .Some(ch) => {
+            if ch == '"' {
+                let _ = json_read_string(mut c)?
+            } else if ch == '{' {
+                c.pos += 1
+                json_skip_ws(mut c)
+                if json_peek(c) == .Some('}') {
+                    c.pos += 1
+                    return
+                }
+                loop {
+                    let _ = json_read_string(mut c)?
+                    json_expect(mut c, ':')?
+                    json_skip_value(mut c, depth + 1)?
+                    json_skip_ws(mut c)
+                    match json_peek(c) {
+                        .Some(',') => { c.pos += 1 }
+                        .Some('}') => {
+                            c.pos += 1
+                            break
+                        }
+                        _ => fail Error.InvalidInput("expected ',' or '}' in baseline JSON object")
+                    }
+                }
+            } else if ch == '[' {
+                c.pos += 1
+                json_skip_ws(mut c)
+                if json_peek(c) == .Some(']') {
+                    c.pos += 1
+                    return
+                }
+                loop {
+                    json_skip_value(mut c, depth + 1)?
+                    json_skip_ws(mut c)
+                    match json_peek(c) {
+                        .Some(',') => { c.pos += 1 }
+                        .Some(']') => {
+                            c.pos += 1
+                            break
+                        }
+                        _ => fail Error.InvalidInput("expected ',' or ']' in baseline JSON array")
+                    }
+                }
+            } else if ch == 't' && c.src[c.pos..c.src.len()].starts_with("true") {
+                c.pos += 4
+            } else if ch == 'f' && c.src[c.pos..c.src.len()].starts_with("false") {
+                c.pos += 5
+            } else if ch == 'n' && c.src[c.pos..c.src.len()].starts_with("null") {
+                c.pos += 4
+            } else if ch == '-' || (ch >= '0' && ch <= '9') {
+                let b: [u8] = c.src
+                if b[c.pos] == '-' {
+                    c.pos += 1
+                }
+                let digits: u64 = 0
+                while c.pos < b.len() && b[c.pos] >= '0' && b[c.pos] <= '9' {
+                    c.pos += 1
+                    digits += 1
+                }
+                if digits == 0 {
+                    fail Error.InvalidInput("invalid JSON number at byte ${c.pos}")
+                }
+                if c.pos < b.len() && b[c.pos] == '.' {
+                    c.pos += 1
+                    while c.pos < b.len() && b[c.pos] >= '0' && b[c.pos] <= '9' {
+                        c.pos += 1
+                    }
+                }
+            } else {
+                fail Error.InvalidInput("unexpected JSON token at byte ${c.pos}")
+            }
+        }
+    }
+}
+
+priv fn json_read_workload(mut c: JsonCursor) -> WorkloadResult fails { Error } {
+    json_expect(mut c, '{')?
+    let workload: str = ""
+    let has_workload: bool = false
+    let count: u64 = 1
+    let min_ns: u64 = 0
+    let p25_ns: u64 = 0
+    let median_ns: u64 = 0
+    let has_median: bool = false
+    let p75_ns: u64 = 0
+    let p95_ns: u64 = 0
+    let p99_ns: u64 = 0
+    let max_ns: u64 = 0
+    let iqr_ns: u64 = 0
+    let mean_ns: u64 = 0
+
+    json_skip_ws(mut c)
+    if json_peek(c) != .Some('}') {
+        loop {
+            let key: str = json_read_string(mut c)?
+            json_expect(mut c, ':')?
+            if key == "workload" {
+                workload = json_read_string(mut c)?
+                has_workload = true
+            } else if key == "count" {
+                count = json_read_u64(mut c)?
+            } else if key == "min_ns_x10" {
+                min_ns = json_read_u64(mut c)?
+            } else if key == "p25_ns_x10" {
+                p25_ns = json_read_u64(mut c)?
+            } else if key == "median_ns_x10" {
+                median_ns = json_read_u64(mut c)?
+                has_median = true
+            } else if key == "p75_ns_x10" {
+                p75_ns = json_read_u64(mut c)?
+            } else if key == "p95_ns_x10" {
+                p95_ns = json_read_u64(mut c)?
+            } else if key == "p99_ns_x10" {
+                p99_ns = json_read_u64(mut c)?
+            } else if key == "max_ns_x10" {
+                max_ns = json_read_u64(mut c)?
+            } else if key == "iqr_ns_x10" {
+                iqr_ns = json_read_u64(mut c)?
+            } else if key == "mean_ns_x10" {
+                mean_ns = json_read_u64(mut c)?
+            } else {
+                json_skip_value(mut c, 0)?
+            }
+            json_skip_ws(mut c)
+            match json_peek(c) {
+                .Some(',') => { c.pos += 1 }
+                .Some('}') => {
+                    c.pos += 1
+                    break
+                }
+                _ => fail Error.InvalidInput("expected ',' or '}' in workload object")
+            }
+        }
+    } else {
+        c.pos += 1
+    }
+
+    if !has_workload || !has_median {
+        fail Error.InvalidInput("baseline workload entry missing 'workload' or 'median_ns_x10'")
+    }
+    WorkloadResult {
+        workload,
+        stats: SampleStats {
+            count,
+            min_ns,
+            p25_ns,
+            median_ns,
+            p75_ns,
+            p95_ns,
+            p99_ns,
+            max_ns,
+            iqr_ns,
+            mean_ns,
+        },
+    }
+}
+
+priv fn json_read_target(mut c: JsonCursor) -> TargetSummary fails { Error } {
+    json_expect(mut c, '{')?
+    let label: str = ""
+    let has_label: bool = false
+    let workloads: Vec<WorkloadResult> = []
+
+    json_skip_ws(mut c)
+    if json_peek(c) != .Some('}') {
+        loop {
+            let key: str = json_read_string(mut c)?
+            json_expect(mut c, ':')?
+            if key == "label" {
+                label = json_read_string(mut c)?
+                has_label = true
+            } else if key == "workloads" {
+                json_expect(mut c, '[')?
+                json_skip_ws(mut c)
+                if json_peek(c) != .Some(']') {
+                    loop {
+                        workloads.push(json_read_workload(mut c)?)
+                        json_skip_ws(mut c)
+                        match json_peek(c) {
+                            .Some(',') => { c.pos += 1 }
+                            .Some(']') => {
+                                c.pos += 1
+                                break
+                            }
+                            _ => fail Error.InvalidInput("expected ',' or ']' in workloads array")
+                        }
+                    }
+                } else {
+                    c.pos += 1
+                }
+            } else {
+                json_skip_value(mut c, 0)?
+            }
+            json_skip_ws(mut c)
+            match json_peek(c) {
+                .Some(',') => { c.pos += 1 }
+                .Some('}') => {
+                    c.pos += 1
+                    break
+                }
+                _ => fail Error.InvalidInput("expected ',' or '}' in target object")
+            }
+        }
+    } else {
+        c.pos += 1
+    }
+
+    if !has_label {
+        fail Error.InvalidInput("baseline target entry missing 'label'")
+    }
+    TargetSummary { label, workloads }
+}
+
+/// Parses a baseline JSON document emitted by `render_json` back into `Vec<TargetSummary>`.
+pub fn parse_baseline_json(json_text: str) -> Vec<TargetSummary> fails { Error } {
+    let c: JsonCursor = JsonCursor { src: json_text.clone(), pos: 0 }
+    json_expect(mut c, '{')?
+    let targets: Vec<TargetSummary> = []
+    let saw_targets: bool = false
+
+    json_skip_ws(mut c)
+    if json_peek(c) != .Some('}') {
+        loop {
+            let key: str = json_read_string(mut c)?
+            json_expect(mut c, ':')?
+            if key == "targets" {
+                saw_targets = true
+                json_expect(mut c, '[')?
+                json_skip_ws(mut c)
+                if json_peek(c) != .Some(']') {
+                    loop {
+                        targets.push(json_read_target(mut c)?)
+                        json_skip_ws(mut c)
+                        match json_peek(c) {
+                            .Some(',') => { c.pos += 1 }
+                            .Some(']') => {
+                                c.pos += 1
+                                break
+                            }
+                            _ => fail Error.InvalidInput("expected ',' or ']' in targets array")
+                        }
+                    }
+                } else {
+                    c.pos += 1
+                }
+            } else {
+                json_skip_value(mut c, 0)?
+            }
+            json_skip_ws(mut c)
+            match json_peek(c) {
+                .Some(',') => { c.pos += 1 }
+                .Some('}') => {
+                    c.pos += 1
+                    break
+                }
+                _ => fail Error.InvalidInput("expected ',' or '}' in baseline root object")
+            }
+        }
+    } else {
+        c.pos += 1
+    }
+
+    json_skip_ws(mut c)
+    if json_peek(c).is_some() {
+        fail Error.InvalidInput("trailing content after baseline JSON root object")
+    }
+    if !saw_targets {
+        fail Error.InvalidInput("baseline JSON missing required 'targets' field")
+    }
+    targets
+}

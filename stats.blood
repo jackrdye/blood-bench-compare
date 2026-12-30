@@ -1,0 +1,441 @@
+namespace blood_bench_compare
+
+pub const VERSION: str = "0.1.0"
+
+priv const MAX_U64: u64 = 18_446_744_073_709_551_615
+
+/// Errors returned by `blood_bench_compare` pure and CLI modules.
+@derive(Eq, Show)
+pub enum Error {
+    EmptySamples
+    InvalidInput(str)
+    InvalidArgs(str)
+    Io(str)
+    CommandFailed(str)
+}
+
+/// Formats an `Error` into a human-readable diagnostic message.
+pub fn format_error(e: Error) -> str {
+    match e {
+        .EmptySamples => "cannot compute statistics over an empty sample set"
+        .InvalidInput(msg) => msg.clone()
+        .InvalidArgs(msg) => msg.clone()
+        .Io(msg) => msg.clone()
+        .CommandFailed(msg) => msg.clone()
+    }
+}
+
+/// Exact integer summary statistics computed over `u64` duration samples.
+///
+/// Scale-invariant across uniform time units (nanoseconds or tenths-of-nanosecond `ns_x10`).
+@derive(Eq, Show)
+pub struct SampleStats {
+    pub count: u64
+    pub min_ns: u64
+    pub p25_ns: u64
+    pub median_ns: u64
+    pub p75_ns: u64
+    pub p95_ns: u64
+    pub p99_ns: u64
+    pub max_ns: u64
+    pub iqr_ns: u64
+    pub mean_ns: u64
+}
+
+/// Outcome of comparing a current benchmark distribution against a saved baseline.
+@derive(Copy, Eq, Show)
+pub enum RegressionVerdict {
+    Pass
+    Improved
+    Noise
+    Regressed
+}
+
+/// Human-readable label for a `RegressionVerdict`.
+pub fn verdict_name(v: RegressionVerdict) -> str {
+    match v {
+        .Pass => "pass"
+        .Improved => "improved"
+        .Noise => "noise"
+        .Regressed => "regressed"
+    }
+}
+
+// ============================================================================
+// Exact 128-bit unsigned integer arithmetic (zero floats, zero overflow traps)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct U128 {
+    hi: u64
+    lo: u64
+}
+
+priv fn u128_from_u64(v: u64) -> U128 {
+    U128 { hi: 0, lo: v }
+}
+
+priv fn u128_add_u64(a: U128, rhs: u64) -> U128 {
+    if rhs > MAX_U64 - a.lo {
+        U128 { hi: a.hi + 1, lo: rhs - (MAX_U64 - a.lo) - 1 }
+    } else {
+        U128 { hi: a.hi, lo: a.lo + rhs }
+    }
+}
+
+priv fn u128_mul_u64(a: u64, b: u64) -> U128 {
+    let mask32: u64 = 4_294_967_295
+    let a_lo: u64 = a & mask32
+    let a_hi: u64 = a >> 32
+    let b_lo: u64 = b & mask32
+    let b_hi: u64 = b >> 32
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = a_lo * b_hi
+    let p2: u64 = a_hi * b_lo
+    let p3: u64 = a_hi * b_hi
+    let mid: u64 = (p0 >> 32) + (p1 & mask32) + (p2 & mask32)
+    let lo: u64 = (p0 & mask32) | ((mid & mask32) << 32)
+    let hi: u64 = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    U128 { hi, lo }
+}
+
+priv fn u128_gt(a: U128, b: U128) -> bool {
+    if a.hi != b.hi {
+        return a.hi > b.hi
+    }
+    a.lo > b.lo
+}
+
+/// Exact 128-bit by 64-bit unsigned division returning `(quotient, remainder)`.
+/// Caller guarantees `d > 0`.
+priv fn u128_div_rem(n: U128, d: u64) -> (U128, u64) {
+    let q_hi: u64 = 0
+    let q_lo: u64 = 0
+    let rem_hi: u64 = 0
+    let rem_lo: u64 = 0
+
+    for step in 0..128 {
+        let bit: u64 = if step < 64 {
+            (n.hi >> (63 - step)) & 1
+        } else {
+            (n.lo >> (127 - step)) & 1
+        }
+        rem_hi = (rem_hi << 1) | (rem_lo >> 63)
+        rem_lo = (rem_lo << 1) | bit
+        if rem_hi > 0 || rem_lo >= d {
+            if rem_lo >= d {
+                rem_lo -= d
+            } else {
+                rem_hi -= 1
+                rem_lo = (MAX_U64 - d) + rem_lo + 1
+            }
+            if step < 64 {
+                q_hi = q_hi | (1u64 << (63 - step))
+            } else {
+                q_lo = q_lo | (1u64 << (127 - step))
+            }
+        }
+    }
+    (U128 { hi: q_hi, lo: q_lo }, rem_lo)
+}
+
+/// Computes `round_half_up(n / d)` capped at `MAX_U64`.
+priv fn u128_div_round_u64(n: U128, d: u64) -> u64 {
+    let half: u64 = d / 2
+    let bumped: U128 = u128_add_u64(n, half)
+    let (q, _) = u128_div_rem(bumped, d)
+    if q.hi > 0 {
+        return MAX_U64
+    }
+    q.lo
+}
+
+// ============================================================================
+// Sorting & Quantile Engine
+// ============================================================================
+
+priv fn sort_u64(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    for i in 1..n {
+        let key: u64 = xs[i]
+        let j: u64 = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+/// Exact integer linear-interpolated percentile (`pct` in `0..=99`) over non-empty ascending `sorted`.
+priv fn percentile_sorted(sorted: [u64], pct: u64) -> u64 {
+    let n: u64 = sorted.len()
+    let pos_x100: U128 = u128_mul_u64(n - 1, pct)
+    let (lo_u128, rem) = u128_div_rem(pos_x100, 100)
+    let lo: u64 = lo_u128.lo
+    if rem == 0 {
+        return sorted[lo]
+    }
+    let diff: u64 = sorted[lo + 1] - sorted[lo]
+    let delta: u64 = u128_div_round_u64(u128_mul_u64(diff, rem), 100)
+    sorted[lo] + delta
+}
+
+/// Computes exact integer statistics over `samples` (rejects empty input with `Error.EmptySamples`).
+pub fn compute_stats(samples: [u64]) -> SampleStats fails { Error } {
+    if samples.is_empty() {
+        fail Error.EmptySamples
+    }
+    let n: u64 = samples.len()
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    let sum: U128 = u128_from_u64(0)
+    for v in samples {
+        sorted.push(v)
+        sum = u128_add_u64(sum, v)
+    }
+    sort_u64(mut sorted)
+
+    let min_ns: u64 = sorted[0]
+    let max_ns: u64 = sorted[n - 1]
+    let p25_ns: u64 = percentile_sorted(sorted, 25)
+    let median_ns: u64 = percentile_sorted(sorted, 50)
+    let p75_ns: u64 = percentile_sorted(sorted, 75)
+    let p95_ns: u64 = percentile_sorted(sorted, 95)
+    let p99_ns: u64 = percentile_sorted(sorted, 99)
+    let iqr_ns: u64 = p75_ns - p25_ns
+    let mean_ns: u64 = u128_div_round_u64(sum, n)
+
+    SampleStats {
+        count: n,
+        min_ns,
+        p25_ns,
+        median_ns,
+        p75_ns,
+        p95_ns,
+        p99_ns,
+        max_ns,
+        iqr_ns,
+        mean_ns,
+    }
+}
+
+// ============================================================================
+// Exact Scaled Ratios, Signed Basis-Point Deltas, and Regression Detection
+// ============================================================================
+
+/// Computes exact rounded ratio `subject_ns / baseline_ns` scaled by 100 (e.g. `113` = `1.13x`).
+/// Returns `0` when `baseline_ns == 0` (use `ratio_opt_x100` to distinguish zero-baseline `N/A`).
+pub fn ratio_x100(subject_ns: u64, baseline_ns: u64) -> u64 {
+    if baseline_ns == 0 {
+        return 0
+    }
+    u128_div_round_u64(u128_mul_u64(subject_ns, 100), baseline_ns)
+}
+
+/// Optional variant of `ratio_x100` returning `.None` when `baseline_ns == 0`.
+pub fn ratio_opt_x100(subject_ns: u64, baseline_ns: u64) -> Option<u64> {
+    if baseline_ns == 0 {
+        return .None
+    }
+    .Some(ratio_x100(subject_ns, baseline_ns))
+}
+
+/// Formats a scaled ratio (`113` -> `"1.13x"`).
+pub fn format_ratio_x100(r_x100: u64) -> str {
+    let whole: u64 = r_x100 / 100
+    let frac: u64 = r_x100 % 100
+    if frac < 10 {
+        "$whole.0${frac}x"
+    } else {
+        "$whole.${frac}x"
+    }
+}
+
+/// Formats an optional scaled ratio (`.None` -> `"N/A"`, `.Some(113)` -> `"1.13x"`).
+pub fn format_opt_ratio(r: Option<u64>) -> str {
+    match r {
+        .Some(v) => format_ratio_x100(v)
+        .None => "N/A"
+    }
+}
+
+/// Computes signed basis-point delta `(current - baseline) / baseline * 10_000`.
+///
+/// Positive values indicate slower (`+1250` = `+12.50%`), negative values indicate faster (`-1800` = `-18.00%`).
+/// Returns `.None` when `baseline_ns == 0`.
+pub fn delta_bps(current_ns: u64, baseline_ns: u64) -> Option<i64> {
+    if baseline_ns == 0 {
+        return .None
+    }
+    let max_i64_u64: u64 = 9_223_372_036_854_775_807
+    if current_ns > baseline_ns {
+        let diff: u64 = current_ns - baseline_ns
+        let mag: u64 = u128_div_round_u64(u128_mul_u64(diff, 10_000), baseline_ns)
+        let clamped: u64 = if mag > max_i64_u64 { max_i64_u64 } else { mag }
+        .Some(clamped.to_i64())
+    } else {
+        let diff: u64 = baseline_ns - current_ns
+        let mag: u64 = u128_div_round_u64(u128_mul_u64(diff, 10_000), baseline_ns)
+        .Some(0i64 - mag.to_i64())
+    }
+}
+
+/// Formats signed basis points as `"+12.50%"`, `"-18.00%"`, `"0.00%"`, or `"N/A"`.
+pub fn format_delta_bps(bps: Option<i64>) -> str {
+    match bps {
+        .None => "N/A"
+        .Some(v) => {
+            if v < 0i64 {
+                let mag: u64 = (0i64 - v).to_u64()
+                let whole: u64 = mag / 100
+                let frac: u64 = mag % 100
+                if frac < 10 { "-$whole.0$frac%" } else { "-$whole.$frac%" }
+            } else if v > 0i64 {
+                let mag: u64 = v.to_u64()
+                let whole: u64 = mag / 100
+                let frac: u64 = mag % 100
+                if frac < 10 { "+$whole.0$frac%" } else { "+$whole.$frac%" }
+            } else {
+                "0.00%"
+            }
+        }
+    }
+}
+
+/// Checks whether `current` regressed past `max_regression_bps` relative to `baseline`.
+///
+/// Uses exact unrounded `u128` cross-multiplication (`|delta| * 10_000 > max_regression_bps * baseline.median_ns`).
+/// When `check_iqr_overlap` is `true` and both sample sets have `count >= 2` with overlapping
+/// `[p25_ns, p75_ns]` interquartile ranges, out-of-band shifts are classified as `RegressionVerdict.Noise`.
+pub fn check_regression(
+    current: SampleStats,
+    baseline: SampleStats,
+    max_regression_bps: u64,
+    check_iqr_overlap: bool,
+) -> RegressionVerdict {
+    if baseline.median_ns == 0 {
+        if current.median_ns == 0 {
+            return RegressionVerdict.Pass
+        }
+        return RegressionVerdict.Regressed
+    }
+
+    let iqrs_overlap: bool = check_iqr_overlap
+        && current.count >= 2
+        && baseline.count >= 2
+        && current.p25_ns <= baseline.p75_ns
+        && baseline.p25_ns <= current.p75_ns
+
+    let threshold: U128 = u128_mul_u64(max_regression_bps, baseline.median_ns)
+
+    if current.median_ns > baseline.median_ns {
+        let diff: u64 = current.median_ns - baseline.median_ns
+        if u128_gt(u128_mul_u64(diff, 10_000), threshold) {
+            if iqrs_overlap {
+                return RegressionVerdict.Noise
+            }
+            return RegressionVerdict.Regressed
+        }
+        return RegressionVerdict.Pass
+    }
+
+    if current.median_ns < baseline.median_ns {
+        let diff: u64 = baseline.median_ns - current.median_ns
+        if u128_gt(u128_mul_u64(diff, 10_000), threshold) {
+            if iqrs_overlap {
+                return RegressionVerdict.Noise
+            }
+            return RegressionVerdict.Improved
+        }
+    }
+
+    RegressionVerdict.Pass
+}
+
+// ============================================================================
+// Exact Human-Readable Duration & Percentage Formatting / Parsing
+// ============================================================================
+
+priv fn format_scaled_2dp(val_x100: u64, suffix: str) -> str {
+    let whole: u64 = val_x100 / 100
+    let frac: u64 = val_x100 % 100
+    if frac < 10 {
+        "$whole.0$frac $suffix"
+    } else {
+        "$whole.$frac $suffix"
+    }
+}
+
+/// Formats exact tenths-of-nanosecond (`ns_x10`, where `10 == 1.0 ns`) into a human-readable duration:
+/// `"272.1 ns"`, `"4.23 us"`, `"12.40 ms"`, `"1.25 s"`.
+pub fn format_ns_x10(ns_x10: u64) -> str {
+    if ns_x10 < 10_000 {
+        let whole: u64 = ns_x10 / 10
+        let tenths: u64 = ns_x10 % 10
+        return "$whole.$tenths ns"
+    }
+    if ns_x10 < 9_999_950 {
+        return format_scaled_2dp((ns_x10 + 50) / 100, "us")
+    }
+    if ns_x10 < 9_999_950_000 {
+        return format_scaled_2dp((ns_x10 + 50_000) / 100_000, "ms")
+    }
+    let s_x100: u64 = u128_div_round_u64(u128_from_u64(ns_x10), 100_000_000)
+    format_scaled_2dp(s_x100, "s")
+}
+
+/// Formats integer nanoseconds (`ns`) into a human-readable duration:
+/// `"379 ns"`, `"4.23 us"`, `"12.40 ms"`, `"1.25 s"`.
+pub fn format_ns(ns: u64) -> str {
+    if ns < 1_000 {
+        return "$ns ns"
+    }
+    if ns < 999_995 {
+        return format_scaled_2dp((ns + 5) / 10, "us")
+    }
+    if ns < 999_995_000 {
+        return format_scaled_2dp((ns + 5_000) / 10_000, "ms")
+    }
+    let s_x100: u64 = u128_div_round_u64(u128_from_u64(ns), 10_000_000)
+    format_scaled_2dp(s_x100, "s")
+}
+
+/// Parses a non-negative percentage string (e.g. `"10"`, `"5.5"`, `"0.25"`) into basis points (`100 == 1.00%`).
+pub fn parse_pct_bps(raw: str) -> u64 fails { Error } {
+    let s: str = raw.trim()
+    let b: [u8] = s
+    let dot: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '.' {
+            if dot.is_some() {
+                fail Error.InvalidArgs("invalid percentage: $raw")
+            }
+            dot = .Some(i)
+        } else if b[i] < '0' || b[i] > '9' {
+            fail Error.InvalidArgs("invalid percentage: $raw")
+        }
+    }
+    match dot {
+        .None => {
+            let w: u64 = std.num.parse_u64(s) catch { _ => fail Error.InvalidArgs("invalid percentage: $raw") }
+            if w > 10_000 {
+                fail Error.InvalidArgs("percentage out of range (max 10000%): $raw")
+            }
+            w * 100
+        }
+        .Some(d) => {
+            let whole_s: str = s[0..d]
+            let frac_s: str = s[(d + 1)..b.len()]
+            if frac_s.len() > 2 {
+                fail Error.InvalidArgs("invalid percentage precision (use up to 2 decimals): $raw")
+            }
+            let w: u64 = std.num.parse_u64(whole_s) catch { _ => fail Error.InvalidArgs("invalid percentage: $raw") }
+            if w > 10_000 {
+                fail Error.InvalidArgs("percentage out of range (max 10000%): $raw")
+            }
+            let f: u64 = std.num.parse_u64(frac_s) catch { _ => fail Error.InvalidArgs("invalid percentage: $raw") }
+            let f_scaled: u64 = if frac_s.len() == 1 { f * 10 } else { f }
+            w * 100 + f_scaled
+        }
+    }
+}

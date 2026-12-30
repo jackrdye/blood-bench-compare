@@ -1,0 +1,675 @@
+namespace blood_bench_compare
+
+test "stats: exact percentiles, 128-bit arithmetic boundaries, ratios, deltas, and durations" {
+    assert (try compute_stats([])) is .Err(Error.EmptySamples)
+    assert format_error(Error.EmptySamples) == "cannot compute statistics over an empty sample set"
+    assert format_error(Error.InvalidInput("bad")) == "bad"
+    assert format_error(Error.InvalidArgs("arg")) == "arg"
+    assert format_error(Error.Io("io")) == "io"
+    assert format_error(Error.CommandFailed("cmd")) == "cmd"
+
+    // 128-bit carry, high-word compare, high-word division, borrow, and saturation boundaries
+    assert u128_add_u64(U128 { hi: 0, lo: MAX_U64 - 5 }, 5) == U128 { hi: 0, lo: MAX_U64 }
+    assert u128_add_u64(U128 { hi: 0, lo: MAX_U64 - 5 }, 6) == U128 { hi: 1, lo: 0 }
+    assert u128_gt(U128 { hi: 2, lo: 0 }, U128 { hi: 1, lo: MAX_U64 })
+    assert !u128_gt(U128 { hi: 1, lo: MAX_U64 }, U128 { hi: 2, lo: 0 })
+    assert u128_gt(U128 { hi: 1, lo: 5 }, U128 { hi: 1, lo: 4 })
+    assert !u128_gt(U128 { hi: 1, lo: 5 }, U128 { hi: 1, lo: 5 })
+    // Exact division exercising high bits and rem_hi > 0 && rem_lo < d borrow path
+    let big_d: u64 = 10_000_000_000_000_000_000
+    let prod: U128 = u128_mul_u64(big_d, 3)
+    let (q_exact, r_exact) = u128_div_rem(prod, big_d)
+    assert q_exact == U128 { hi: 0, lo: 3 } && r_exact == 0
+    let (q_plus, r_plus) = u128_div_rem(u128_add_u64(prod, 7), big_d)
+    assert q_plus == U128 { hi: 0, lo: 3 } && r_plus == 7
+    // Exact division exercising rem_hi == 1 && rem_lo < d borrow path (d = MAX_U64)
+    let (q_borrow, r_borrow) = u128_div_rem(U128 { hi: 1, lo: 5 }, MAX_U64)
+    assert q_borrow == U128 { hi: 0, lo: 1 } && r_borrow == 6
+    // Exact division where quotient has hi > 0 -> saturation in u128_div_round_u64
+    let (q_hi_res, r_hi_res) = u128_div_rem(U128 { hi: 5, lo: 10 }, 2)
+    assert q_hi_res.hi == 2 && r_hi_res == 0
+    assert u128_div_round_u64(U128 { hi: 5, lo: 0 }, 2) == MAX_U64
+
+    // Single sample
+    let s1: SampleStats = compute_stats([420])?
+    assert s1.count == 1 && s1.min_ns == 420 && s1.p25_ns == 420 && s1.median_ns == 420
+    assert s1.p75_ns == 420 && s1.p95_ns == 420 && s1.p99_ns == 420 && s1.max_ns == 420
+    assert s1.iqr_ns == 0 && s1.mean_ns == 420
+
+    // Unsorted 5 samples: [100, 200, 300, 400, 500]
+    let s5: SampleStats = compute_stats([500, 100, 400, 200, 300])?
+    assert s5.count == 5 && s5.min_ns == 100 && s5.p25_ns == 200 && s5.median_ns == 300
+    assert s5.p75_ns == 400 && s5.p95_ns == 480 && s5.p99_ns == 496 && s5.max_ns == 500
+    assert s5.iqr_ns == 200 && s5.mean_ns == 300
+
+    // Even count interpolation: [10, 20, 30, 40]
+    let s4: SampleStats = compute_stats([40, 10, 30, 20])?
+    assert s4.median_ns == 25 && s4.p25_ns == 18 && s4.p75_ns == 33 && s4.iqr_ns == 15 && s4.mean_ns == 25
+
+    // Overflow-safe mean using exact 128-bit sum near MAX_U64
+    let big: u64 = 18_000_000_000_000_000_000
+    let s_big: SampleStats = compute_stats([big, big + 2, big + 4])?
+    assert s_big.mean_ns == big + 2
+    assert s_big.median_ns == big + 2
+
+    // Exact integer ratios (zero floats, safe zero-baseline, frac == 10 boundary)
+    assert ratio_x100(113, 100) == 113
+    assert ratio_x100(134, 100) == 134
+    assert ratio_x100(2, 3) == 67
+    assert ratio_x100(100, 0) == 0
+    assert ratio_opt_x100(100, 0).is_none()
+    assert ratio_opt_x100(105, 100) == .Some(105)
+    assert format_ratio_x100(113) == "1.13x"
+    assert format_ratio_x100(110) == "1.10x"
+    assert format_ratio_x100(105) == "1.05x"
+    assert format_ratio_x100(0) == "0.00x"
+    assert format_opt_ratio(.None) == "N/A"
+    assert format_opt_ratio(.Some(134)) == "1.34x"
+    assert ratio_x100(big, big) == 100
+
+    // Signed basis-point deltas including frac == 10 and saturation clamp
+    assert delta_bps(1125, 1000) == .Some(1250i64)
+    assert delta_bps(820, 1000) == .Some(-1800i64)
+    assert delta_bps(1000, 1000) == .Some(0i64)
+    assert delta_bps(500, 0).is_none()
+    assert delta_bps(MAX_U64, 1) == .Some(9_223_372_036_854_775_807i64)
+    assert format_delta_bps(.Some(1250i64)) == "+12.50%"
+    assert format_delta_bps(.Some(110i64)) == "+1.10%"
+    assert format_delta_bps(.Some(5i64)) == "+0.05%"
+    assert format_delta_bps(.Some(-1800i64)) == "-18.00%"
+    assert format_delta_bps(.Some(-110i64)) == "-1.10%"
+    assert format_delta_bps(.Some(-9i64)) == "-0.09%"
+    assert format_delta_bps(.Some(0i64)) == "0.00%"
+    assert format_delta_bps(.None) == "N/A"
+
+    // Exact human-readable duration formatting with exact rollover & frac == 10 boundaries
+    assert format_ns_x10(2721) == "272.1 ns"
+    assert format_ns_x10(3798) == "379.8 ns"
+    assert format_ns_x10(9999) == "999.9 ns"
+    assert format_ns_x10(10_000) == "1.00 us"
+    assert format_ns_x10(11_000) == "1.10 us"
+    assert format_ns_x10(42_300) == "4.23 us"
+    assert format_ns_x10(40_500) == "4.05 us"
+    assert format_ns_x10(9_999_949) == "999.99 us"
+    assert format_ns_x10(9_999_950) == "1.00 ms"
+    assert format_ns_x10(124_000_000) == "12.40 ms"
+    assert format_ns_x10(9_999_949_999) == "999.99 ms"
+    assert format_ns_x10(9_999_950_000) == "1.00 s"
+    assert format_ns_x10(12_500_000_000) == "1.25 s"
+
+    assert format_ns(379) == "379 ns"
+    assert format_ns(999) == "999 ns"
+    assert format_ns(1_000) == "1.00 us"
+    assert format_ns(1_100) == "1.10 us"
+    assert format_ns(4_230) == "4.23 us"
+    assert format_ns(999_994) == "999.99 us"
+    assert format_ns(999_995) == "1.00 ms"
+    assert format_ns(12_400_000) == "12.40 ms"
+    assert format_ns(999_994_999) == "999.99 ms"
+    assert format_ns(999_995_000) == "1.00 s"
+    assert format_ns(1_250_000_000) == "1.25 s"
+
+    // Percentage parser -> basis points (exact character & range boundaries)
+    assert parse_pct_bps("0")? == 0
+    assert parse_pct_bps("9")? == 900
+    assert parse_pct_bps("10")? == 1_000
+    assert parse_pct_bps("5.5")? == 550
+    assert parse_pct_bps("0.25")? == 25
+    assert parse_pct_bps("10000")? == 1_000_000
+    assert parse_pct_bps("10000.0")? == 1_000_000
+    assert (try parse_pct_bps("")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps("10.123")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps("1.2.3")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps(".5")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps("5.")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps(".")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps("10001")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps("10001.0")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps("/")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps(":")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bps("abc")) is .Err(Error.InvalidArgs(_))
+}
+
+test "stats: regression detection verdicts, exact thresholds, count==2, and touching IQRs" {
+    let base_zero: SampleStats = compute_stats([0])?
+    let cur_zero: SampleStats = compute_stats([0])?
+    let cur_pos: SampleStats = compute_stats([10])?
+    assert check_regression(cur_zero, base_zero, 1_000, true) == RegressionVerdict.Pass
+    assert check_regression(cur_pos, base_zero, 1_000, true) == RegressionVerdict.Regressed
+
+    // Tight non-overlapping samples: baseline median = 1000, threshold = 10% (1000 bps)
+    let base: SampleStats = compute_stats([990, 1000, 1010])?
+    let within: SampleStats = compute_stats([1095, 1100, 1105])?
+    let regressed: SampleStats = compute_stats([1100, 1101, 1102])?
+    let improved: SampleStats = compute_stats([895, 899, 900])?
+    let slight_faster: SampleStats = compute_stats([900, 900, 900])?
+
+    assert check_regression(within, base, 1_000, true) == RegressionVerdict.Pass
+    assert check_regression(regressed, base, 1_000, true) == RegressionVerdict.Regressed
+    assert check_regression(improved, base, 1_000, true) == RegressionVerdict.Improved
+    assert check_regression(slight_faster, base, 1_000, true) == RegressionVerdict.Pass
+
+    // Exact count == 2 and touching IQR boundaries (current.p25 == base.p75 and base.p25 == current.p75)
+    let base2: SampleStats = SampleStats { count: 2, min_ns: 800, p25_ns: 900, median_ns: 1000, p75_ns: 1100, p95_ns: 1200, p99_ns: 1200, max_ns: 1200, iqr_ns: 200, mean_ns: 1000 }
+    let touch_slow: SampleStats = SampleStats { count: 2, min_ns: 1100, p25_ns: 1100, median_ns: 1200, p75_ns: 1300, p95_ns: 1300, p99_ns: 1300, max_ns: 1300, iqr_ns: 200, mean_ns: 1200 }
+    let touch_fast: SampleStats = SampleStats { count: 2, min_ns: 700, p25_ns: 700, median_ns: 800, p75_ns: 900, p95_ns: 900, p99_ns: 900, max_ns: 900, iqr_ns: 200, mean_ns: 800 }
+    assert check_regression(touch_slow, base2, 1_000, true) == RegressionVerdict.Noise
+    assert check_regression(touch_slow, base2, 1_000, false) == RegressionVerdict.Regressed
+    assert check_regression(touch_fast, base2, 1_000, true) == RegressionVerdict.Noise
+    assert check_regression(touch_fast, base2, 1_000, false) == RegressionVerdict.Improved
+
+    // Single-sample sets never trigger IQR noise suppression (count < 2)
+    let single_base: SampleStats = compute_stats([1000])?
+    let single_slow: SampleStats = compute_stats([1200])?
+    assert check_regression(single_slow, single_base, 1_000, true) == RegressionVerdict.Regressed
+
+    assert verdict_name(RegressionVerdict.Pass) == "pass"
+    assert verdict_name(RegressionVerdict.Improved) == "improved"
+    assert verdict_name(RegressionVerdict.Noise) == "noise"
+    assert verdict_name(RegressionVerdict.Regressed) == "regressed"
+}
+
+test "parser: duration units, ANSI/CRLF/ws helpers, blood bench tables, BENCH lines, and config" {
+    // ASCII lower boundaries 'A' and 'Z'
+    assert ascii_lower("AZaz09") == "azaz09"
+    assert parse_output_format("AUTO")? == OutputFormat.Auto
+    assert parse_output_format("Blood")? == OutputFormat.Blood
+    assert parse_output_format("lines")? == OutputFormat.Lines
+    assert (try parse_output_format("csv")) is .Err(Error.InvalidInput(_))
+
+    // split_lines with leading blank line, CRLF, trailing \r, no trailing \n
+    let sl: Vec<str> = split_lines("\na\r\nb\rc\r")
+    assert sl == ["", "a", "b\rc"]
+    assert split_lines("x\n") == ["x"]
+    // split_ws with space, tab, \r
+    assert split_ws("  a\tb\rc  ") == ["a", "b", "c"]
+    // strip_ansi boundaries: 0x40 '@', 0x7E '~', bare ESC at EOF, non-CSI ESC X
+    assert strip_ansi("\x1b[0@hi\x1b[0~!\x1bX\x1b") == "hi!\x1bX\x1b"
+    // contains_substr boundaries
+    assert contains_substr("abc", "")
+    assert !contains_substr("ab", "abc")
+    assert contains_substr("abc", "abc")
+    assert contains_substr("abc", "c")
+    assert !contains_substr("abc", "d")
+    // is_divider_line boundaries
+    assert !is_divider_line("--")
+    assert is_divider_line("---")
+    assert is_divider_line("===")
+    assert !is_divider_line("-a-")
+
+    // Exact duration parsing -> ns_x10 including 11th fractional digit rounding & invalid chars
+    assert parse_duration_ns_x10("272.1", "ns/iter")? == 2_721
+    assert parse_duration_ns_x10("11,565", "ns/iter")? == 115_650
+    assert parse_duration_ns_x10("2.84", "us")? == 28_400
+    assert parse_duration_ns_x10("2.84", "µs/iter")? == 28_400
+    assert parse_duration_ns_x10("2.84", "μs/iter")? == 28_400
+    assert parse_duration_ns_x10("12.40", "ms/iter")? == 124_000_000
+    assert parse_duration_ns_x10("1.25", "s")? == 12_500_000_000
+    assert parse_duration_ns_x10("0.53", "ns/iter")? == 5
+    assert parse_duration_ns_x10("0.00000000005", "s")? == 1
+    assert parse_duration_ns_x10("0.00000000004", "s")? == 0
+
+    assert (try parse_duration_ns_x10("", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("10", "min")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10(",100", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("100,", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("1,,000", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("1.2,3", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("1..2", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("1.", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("/", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10(":", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("12x", "ns")) is .Err(Error.InvalidInput(_))
+    assert (try parse_duration_ns_x10("9999999999999999999", "s")) is .Err(Error.InvalidInput(_))
+
+    // ANSI stripping + exact 3-token & 5-token inline blood bench rows
+    let colored: str = "\x1b[32mblood_fix.bench_decode\x1b[0m   272.1 ns/iter   285.6 ns/iter\nwl_exact3 10 ns/iter\n"
+    let c_samples: Vec<BenchSample> = parse_blood_bench_output(colored)
+    assert c_samples.len() == 2
+    assert c_samples[0].workload == "blood_fix.bench_decode" && c_samples[0].median_ns_x10 == 2_721 && c_samples[0].p95_ns_x10 == .Some(2_856)
+    assert c_samples[1].workload == "wl_exact3" && c_samples[1].median_ns_x10 == 100 && c_samples[1].p95_ns_x10.is_none()
+
+    // Inline-unit blood bench table with commas & mixed units
+    let inline_tbl: str = """
+blood_fix.bench_decode_new_order_single   272.1 ns/iter   285.6 ns/iter   1.7 MiB
+blood_ledger.bench_post_batch_100        11,565 ns/iter  12,410 ns/iter   2.1 MiB
+blood_xml.bench_parse_pacs008              2.84 µs/iter    3.10 µs/iter   3.0 MiB
+blood_wal.bench_sync_100                   1.25 ms/iter                   4.0 MiB
+BENCH ignored_by_blood_parser 100 ns
+"""
+    let in_s: Vec<BenchSample> = parse_blood_bench_output(inline_tbl)
+    assert in_s.len() == 4
+    assert in_s[0].workload == "blood_fix.bench_decode_new_order_single" && in_s[0].median_ns_x10 == 2_721 && in_s[0].p95_ns_x10 == .Some(2_856)
+    assert in_s[1].workload == "blood_ledger.bench_post_batch_100" && in_s[1].median_ns_x10 == 115_650 && in_s[1].p95_ns_x10 == .Some(124_100)
+    assert in_s[2].workload == "blood_xml.bench_parse_pacs008" && in_s[2].median_ns_x10 == 28_400 && in_s[2].p95_ns_x10 == .Some(31_000)
+    assert in_s[3].workload == "blood_wal.bench_sync_100" && in_s[3].median_ns_x10 == 12_500_000 && in_s[3].p95_ns_x10.is_none()
+
+    // Real Blood 0.0.26 header-unit table format (including exact 3-token row without RSS)
+    let header_tbl: str = """
+name                   median ns/iter  p95 ns/iter  peak RSS
+------------------------------------------------------------
+probe.bench_probe_add            0.53         0.57   1.7 MiB
+pkg.bench_exact3                272.1        285.6
+bench: 2 benchmarks (-O3)
+"""
+    let hdr_s: Vec<BenchSample> = parse_blood_bench_output(header_tbl)
+    assert hdr_s.len() == 2
+    assert hdr_s[0].workload == "probe.bench_probe_add" && hdr_s[0].median_ns_x10 == 5 && hdr_s[0].p95_ns_x10 == .Some(6)
+    assert hdr_s[1].workload == "pkg.bench_exact3" && hdr_s[1].median_ns_x10 == 2_721 && hdr_s[1].p95_ns_x10 == .Some(2_856)
+
+    // Header-unit tables with us/ms/s headers
+    let hdr_us: str = "name  median µs/iter  p95 µs/iter\n===\nwl_a  4.50\n"
+    let us_s: Vec<BenchSample> = parse_blood_bench_output(hdr_us)
+    assert us_s.len() == 1 && us_s[0].median_ns_x10 == 45_000 && us_s[0].p95_ns_x10.is_none()
+    let hdr_ms: str = "name  median ms/iter\n---\nwl_b  2.0\n"
+    assert parse_blood_bench_output(hdr_ms)[0].median_ns_x10 == 20_000_000
+    let hdr_sec: str = "name  median s/iter\n---\nwl_c  1.5\n"
+    assert parse_blood_bench_output(hdr_sec)[0].median_ns_x10 == 15_000_000_000
+
+    // Generic BENCH lines + Auto dispatch (including short BENCH line and 4-tok non-BENCH line)
+    let lines_out: str = """
+starting harness...
+BENCH short 10
+OTHER wl 10 ns
+BENCH wal_roundtrip_100 52300 ns
+BENCH decode_0100 272.0 ns 289.5 ns
+BENCH parse_pacs008 2.84 us
+BENCH bad_unit 10 fortnights
+done.
+"""
+    let ls: Vec<BenchSample> = parse_bench_lines(lines_out)
+    assert ls.len() == 3
+    assert ls[0].workload == "wal_roundtrip_100" && ls[0].median_ns_x10 == 523_000 && ls[0].p95_ns_x10.is_none()
+    assert ls[1].workload == "decode_0100" && ls[1].median_ns_x10 == 2_720 && ls[1].p95_ns_x10 == .Some(2_895)
+    assert ls[2].workload == "parse_pacs008" && ls[2].median_ns_x10 == 28_400
+
+    assert parse_bench_output(lines_out, OutputFormat.Auto).len() == 3
+    assert parse_bench_output(lines_out, OutputFormat.Lines).len() == 3
+    assert parse_bench_output(header_tbl, OutputFormat.Auto).len() == 2
+    assert parse_bench_output(header_tbl, OutputFormat.Blood).len() == 2
+
+    // Declarative bench.conf config parser (including exact timeout 86400 boundary)
+    let conf_text: str = """
+# Cross-language comparison config
+reference rust
+runs 5
+warmup 2
+timeout 86400
+caveat Both binaries compiled with -O3.
+caveat Single-threaded run.
+target blood blood blood bench --samples 10 --min-ms 150
+target rust lines ./target/release/rust_bench --mode fast
+"""
+    let sc: SuiteConfig = parse_suite_config(conf_text)?
+    assert sc.reference == .Some("rust")
+    assert sc.runs == .Some(5) && sc.warmup == .Some(2) && sc.timeout_secs == .Some(86_400)
+    assert sc.caveats.len() == 2
+    assert sc.targets.len() == 2
+    assert sc.targets[0].label == "blood" && sc.targets[0].format == OutputFormat.Blood
+    assert sc.targets[0].command == "blood bench --samples 10 --min-ms 150"
+    assert sc.targets[1].label == "rust" && sc.targets[1].format == OutputFormat.Lines
+    assert sc.targets[1].command == "./target/release/rust_bench --mode fast"
+
+    // Config validation errors + exact 1-based line numbers
+    match try parse_suite_config("unknown foo\n") {
+        .Err(Error.InvalidInput(msg)) => assert contains_substr(msg, "line 1:")
+        _ => assert false
+    }
+    assert (try parse_suite_config("target\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("target blood\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("target blood blood\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("target a lines cmd1\ntarget a lines cmd2\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("reference\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("runs 0\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("runs abc\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("warmup -1\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("timeout 0\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("timeout 86401\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_suite_config("caveat   \n")) is .Err(Error.InvalidInput(_))
+}
+
+test "report: Markdown 3-target rendering, JSON baseline roundtrip, escaping, and parser edge cases" {
+    let t_rust: TargetSummary = TargetSummary {
+        label: "rust",
+        workloads: [
+            WorkloadResult { workload: "decode", stats: compute_stats([2_000, 2_000, 2_000])? },
+            WorkloadResult { workload: "encode", stats: compute_stats([1_000, 1_000, 1_000])? },
+        ],
+    }
+    let t_blood: TargetSummary = TargetSummary {
+        label: "blood",
+        workloads: [
+            WorkloadResult { workload: "decode", stats: compute_stats([2_260, 2_260, 2_260])? },
+            WorkloadResult { workload: "only_blood", stats: compute_stats([500, 500, 500])? },
+        ],
+    }
+    let t_go: TargetSummary = TargetSummary {
+        label: "go",
+        workloads: [
+            WorkloadResult { workload: "decode", stats: compute_stats([3_000, 3_000, 3_000])? },
+        ],
+    }
+
+    let base_rep: ComparisonReport = build_comparison_report(
+        .Some("rust"),
+        3,
+        1,
+        [t_rust.clone(), t_blood.clone(), t_go.clone()],
+        ["Same input fixture.", "Pinned CPU."],
+        .None,
+        1_000,
+        true,
+    )
+    assert base_rep.regressions.is_empty() && !has_regressions(base_rep.regressions)
+
+    // Verify 3-target Markdown header & alignment columns (kills i != ri -> i == ri!)
+    let md: str = render_markdown_table(base_rep)
+    assert contains_substr(md, "| Workload | rust (median / p95) | blood (median / p95) | go (median / p95) | blood vs rust | go vs rust |")
+    assert contains_substr(md, "| :--- | ---: | ---: | ---: | ---: | ---: |")
+    assert contains_substr(md, "| `decode` | 200.0 ns / 200.0 ns | 226.0 ns / 226.0 ns | 300.0 ns / 300.0 ns | 1.13x | 1.50x |")
+    assert contains_substr(md, "| `encode` | 100.0 ns / 100.0 ns | — | — | — | — |")
+    assert contains_substr(md, "| `only_blood` | — | 50.0 ns / 50.0 ns | — | — | — |")
+    assert contains_substr(md, "### Methodology & Caveats")
+    assert contains_substr(md, "Same input fixture.")
+
+    // Lossless JSON roundtrip including multi-caveat commas
+    let js: str = render_json(base_rep)
+    assert contains_substr(js, "\"tool\": \"blood-bench-compare\"")
+    assert contains_substr(js, "\"Same input fixture.\",\n    \"Pinned CPU.\"")
+    assert !contains_substr(js, "\\u0020")
+    let parsed_targets: Vec<TargetSummary> = parse_baseline_json(js)?
+    assert parsed_targets == [t_rust.clone(), t_blood.clone(), t_go]
+
+    // Pass-only regression check kills `== -> !=` in has_regressions
+    let pass_rep: ComparisonReport = build_comparison_report(
+        .Some("rust"),
+        3,
+        0,
+        [t_rust.clone()],
+        [],
+        .Some(parsed_targets.clone()),
+        10,
+        true,
+    )
+    assert pass_rep.regressions.len() == 2
+    assert !has_regressions(pass_rep.regressions)
+    let pass_md: str = render_markdown_table(pass_rep)
+    assert contains_substr(pass_md, "(threshold: +0.10%)")
+
+    // Regression run with 3 regression entries verifies exact JSON commas between regression entries
+    let t_blood_slow: TargetSummary = TargetSummary {
+        label: "blood",
+        workloads: [
+            WorkloadResult { workload: "decode", stats: compute_stats([2_712, 2_712, 2_712])? },
+        ],
+    }
+    let reg_rep: ComparisonReport = build_comparison_report(
+        .Some("rust"),
+        3,
+        0,
+        [t_rust, t_blood_slow],
+        [],
+        .Some(parsed_targets),
+        1_000,
+        true,
+    )
+    assert reg_rep.regressions.len() == 3
+    assert has_regressions(reg_rep.regressions)
+    assert reg_rep.regressions[0].verdict == RegressionVerdict.Pass
+    assert reg_rep.regressions[1].verdict == RegressionVerdict.Pass
+    assert reg_rep.regressions[2].verdict == RegressionVerdict.Regressed
+    assert reg_rep.regressions[2].delta_bps == .Some(2_000i64)
+
+    let reg_js: str = render_json(reg_rep)
+    assert contains_substr(reg_js, "    },\n    {\n      \"target\": \"blood\"")
+    assert !contains_substr(reg_js, "    },\n  ]\n}")
+    assert parse_baseline_json(reg_js)?.len() == 2
+
+    let reg_md: str = render_markdown_table(reg_rep)
+    assert contains_substr(reg_md, "### Baseline Regression Check (threshold: +10.00%)")
+    assert contains_substr(reg_md, "| blood | `decode` | 226.0 ns | 271.2 ns | +20.00% | regressed |")
+    assert contains_substr(reg_md, "Cross-language timings are sensitive")
+
+    // JSON serializer escaping + parser unescaping (all hex digits, UTF-8 0x7F/0x80/0x7FF/0x800, control chars)
+    let tricky_rep: ComparisonReport = build_comparison_report(
+        .None,
+        1,
+        0,
+        [TargetSummary {
+            label: "a\"b\\c \t\n\r\x07→",
+            workloads: [WorkloadResult { workload: "w1", stats: compute_stats([100])? }],
+        }],
+        [],
+        .None,
+        505,
+        true,
+    )
+    let tricky_js: str = render_json(tricky_rep)
+    assert contains_substr(tricky_js, "\\u0007")
+    assert !contains_substr(tricky_js, "\\u0020")
+    let tricky_back: Vec<TargetSummary> = parse_baseline_json(tricky_js)?
+    assert tricky_back[0].label == "a\"b\\c \t\n\r\x07→"
+
+    // Parser handles extra unknown fields (bool/null/neg/float 0..9/nested obj/arr) and full \uXXXX hex & UTF-8 boundaries
+    let ext_json: str = """
+{
+  "extra_bool": true,
+  "extra_false": false,
+  "extra_null": null,
+  "extra_num": -12.09,
+  "extra_empty_obj": {},
+  "extra_empty_arr": [],
+  "extra_nested": {"k": [1, {"a": "b"}]},
+  "targets": [
+    {
+      "label": "x\\u007f\\u0080\\u07ff\\u0800\\u00aF\\u00Af\\u00FA\\u00fa\\b\\f\\/",
+      "workloads": [
+        {"workload": "x", "median_ns_x10": 500, "extra": null}
+      ]
+    }
+  ]
+}
+"""
+    let ext_targets: Vec<TargetSummary> = parse_baseline_json(ext_json)?
+    assert ext_targets.len() == 1 && ext_targets[0].workloads[0].stats.median_ns == 500
+    assert ext_targets[0].label == "x\x7f\u{80}\u{7ff}\u{800}\u{af}\u{af}\u{fa}\u{fa}\x08\x0c/"
+
+    // Deep nesting boundary: depth 32 (33 nested arrays) ok, depth 33 (34 nested arrays) fails
+    let ok_nest: str = "{\"d\":"
+    let deep_nest: str = "{\"d\":"
+    for _ in 0..33 { ok_nest.push("["); deep_nest.push("[") }
+    deep_nest.push("[")
+    deep_nest.push("]")
+    for _ in 0..33 { ok_nest.push("]"); deep_nest.push("]") }
+    ok_nest.push(",\"targets\":[]}")
+    deep_nest.push(",\"targets\":[]}")
+    assert parse_baseline_json(ok_nest)?.is_empty()
+    assert (try parse_baseline_json(deep_nest)) is .Err(Error.InvalidInput(_))
+
+    // Malformed baseline JSON rejection covering every guard
+    assert (try parse_baseline_json("")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("[]")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": []} trailing")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{}]}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"a\", \"workloads\": [{\"workload\": \"w\"}]}]}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"a\", \"workloads\": [{\"median_ns_x10\": 10}]}]}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"\\z\"}]}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"\\")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"\\u123")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"\\u1234")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"\\u12GG\"}]}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"unterminated")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"targets\": [{\"label\": \"a\", \"workloads\": [{\"workload\": \"w\", \"median_ns_x10\": \"nope\"}]}]}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"x\": truth, \"targets\": []}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"x\": falsx, \"targets\": []}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"x\": nulx, \"targets\": []}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"x\": -, \"targets\": []}")) is .Err(Error.InvalidInput(_))
+    assert (try parse_baseline_json("{\"x\": @, \"targets\": []}")) is .Err(Error.InvalidInput(_))
+}
+
+test "runner & CLI: cmd specs, aggregation, config merge, validation, shell command, and CLI parsing" {
+    let s1: TargetSpec = parse_cmd_spec("blood=blood bench --samples 5")?
+    assert s1.label == "blood" && s1.format == OutputFormat.Auto && s1.command == "blood bench --samples 5"
+    let s2: TargetSpec = parse_cmd_spec("rust:lines=./run_rust --arg=1")?
+    assert s2.label == "rust" && s2.format == OutputFormat.Lines && s2.command == "./run_rust --arg=1"
+    assert (try parse_cmd_spec("no_equals")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cmd_spec("=cmd")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cmd_spec("lbl=")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cmd_spec(":lines=cmd")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cmd_spec("lbl:=cmd")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cmd_spec("lbl:bogus=cmd")) is .Err(Error.InvalidInput(_))
+
+    // Aggregation preserves single-run inner p95 only when > median and aggregates multi-run medians
+    let single_run: TargetSummary = aggregate_target_samples("blood", [[
+        BenchSample { workload: "decode", median_ns_x10: 2_721, p95_ns_x10: .Some(2_856) },
+    ]])?
+    assert single_run.workloads.len() == 1
+    assert single_run.workloads[0].stats.median_ns == 2_721
+    assert single_run.workloads[0].stats.p95_ns == 2_856
+
+    let multi_run: TargetSummary = aggregate_target_samples("rust", [
+        [BenchSample { workload: "decode", median_ns_x10: 2_000, p95_ns_x10: .None }],
+        [BenchSample { workload: "decode", median_ns_x10: 2_200, p95_ns_x10: .None }],
+        [BenchSample { workload: "decode", median_ns_x10: 2_100, p95_ns_x10: .None }],
+    ])?
+    assert multi_run.workloads[0].stats.count == 3
+    assert multi_run.workloads[0].stats.median_ns == 2_100
+    assert (try aggregate_target_samples("empty", [[]])) is .Err(Error.CommandFailed(_))
+
+    // Pure RunConfig validation boundaries
+    let valid_cfg: RunConfig = RunConfig {
+        config_path: .None,
+        targets: [s1.clone()],
+        reference: .Some("blood"),
+        runs: 1,
+        warmup: 0,
+        timeout_secs: 86_400,
+        emit_markdown: true,
+        json_out: .None,
+        save_baseline: .None,
+        baseline_path: .None,
+        max_regression_bps: 1_000,
+        check_iqr_overlap: true,
+        caveats: [],
+    }
+    validate_run_config(valid_cfg)?
+    let no_targets: RunConfig = valid_cfg.clone()
+    no_targets.targets = []
+    no_targets.reference = .None
+    assert (try validate_run_config(no_targets)) is .Err(Error.InvalidArgs(_))
+    let zero_runs: RunConfig = valid_cfg.clone()
+    zero_runs.runs = 0
+    assert (try validate_run_config(zero_runs)) is .Err(Error.InvalidArgs(_))
+    let zero_to: RunConfig = valid_cfg.clone()
+    zero_to.timeout_secs = 0
+    assert (try validate_run_config(zero_to)) is .Err(Error.InvalidArgs(_))
+    let huge_to: RunConfig = valid_cfg.clone()
+    huge_to.timeout_secs = 86_401
+    assert (try validate_run_config(huge_to)) is .Err(Error.InvalidArgs(_))
+    let bad_ref: RunConfig = valid_cfg.clone()
+    bad_ref.reference = .Some("missing")
+    assert (try validate_run_config(bad_ref)) is .Err(Error.InvalidArgs(_))
+
+    // Shell command builder & path_parent
+    let scmd: std.sys.Command = build_shell_command("echo hi", 30)
+    assert scmd.program == "/bin/sh" && scmd.args == ["-c", "echo hi"] && scmd.timeout_ns == 30_000_000_000
+    assert path_parent("/tmp/out.json") == .Some("/tmp")
+    assert path_parent("/out.json") == .Some("/")
+    assert path_parent("out.json").is_none()
+
+    // CLI args parser
+    assert parse_cli_args(["--help"])? is .Help
+    assert parse_cli_args(["-h"])? is .Help
+    assert parse_cli_args(["--version"])? is .Version
+    assert contains_substr(usage_text(), "blood-bench-compare")
+    assert (try parse_cli_args(["--bogus"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--runs", "0"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--timeout", "0"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--timeout", "86401"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--cmd", "a=1", "--cmd", "a=2"])) is .Err(Error.InvalidArgs(_))
+
+    match parse_cli_args([
+        "--config", "bench.conf",
+        "--cmd", "blood:blood=echo ok",
+        "--reference", "blood",
+        "--runs", "5",
+        "--warmup", "1",
+        "--timeout", "45",
+        "--markdown",
+        "--json", "/tmp/r.json",
+        "--save-baseline", "/tmp/b.json",
+        "--baseline", "/tmp/b.json",
+        "--max-regression-pct", "7.5",
+        "--no-iqr-noise",
+        "--caveat", "Single-threaded.",
+    ])? {
+        .Run { cfg, overrides } => {
+            assert cfg.config_path == .Some("bench.conf")
+            assert cfg.targets.len() == 1 && cfg.reference == .Some("blood")
+            assert cfg.runs == 5 && cfg.warmup == 1 && cfg.timeout_secs == 45
+            assert overrides.runs && overrides.warmup && overrides.timeout
+            assert cfg.emit_markdown && cfg.json_out == .Some("/tmp/r.json")
+            assert cfg.save_baseline == .Some("/tmp/b.json") && cfg.baseline_path == .Some("/tmp/b.json")
+            assert cfg.max_regression_bps == 750 && !cfg.check_iqr_overlap
+            assert cfg.caveats == ["Single-threaded."]
+
+            // Merge with SuiteConfig where CLI flags take precedence
+            let suite: SuiteConfig = parse_suite_config("target rust lines echo rust\nreference rust\nruns 9\nwarmup 3\ntimeout 99\ncaveat From conf.\n")?
+            let merged: RunConfig = merge_config(cfg, suite, CliOverrides { runs: true, warmup: false, timeout: false })?
+            assert merged.targets.len() == 2
+            assert merged.reference == .Some("blood")
+            assert merged.runs == 5 && merged.warmup == 3 && merged.timeout_secs == 99
+            assert merged.caveats == ["From conf.", "Single-threaded."]
+
+            // Duplicate target between config and CLI --cmd is rejected
+            let dup_suite: SuiteConfig = parse_suite_config("target blood lines echo dup\n")?
+            assert (try merge_config(cfg, dup_suite, CliOverrides { runs: false, warmup: false, timeout: false })) is .Err(Error.InvalidArgs(_))
+        }
+        _ => assert false
+    }
+}
+
+test "seeded fuzz: stats, parsers, config, Markdown, and JSON baseline roundtrip invariants" (seed: u64, mut t: std.Tape) {
+    let n: u64 = 1 + t.pick(24)
+    let samples: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        samples.push(t.pick(10_000_000))
+    }
+    let st: SampleStats = compute_stats(samples)?
+    assert st.count == n
+    assert st.min_ns <= st.p25_ns && st.p25_ns <= st.median_ns
+    assert st.median_ns <= st.p75_ns && st.p75_ns <= st.p95_ns
+    assert st.p95_ns <= st.p99_ns && st.p99_ns <= st.max_ns
+    assert st.iqr_ns == st.p75_ns - st.p25_ns
+    assert st.min_ns <= st.mean_ns && st.mean_ns <= st.max_ns
+
+    let _ = format_ns_x10(st.median_ns)
+    let _ = format_ns(st.median_ns)
+    let _ = check_regression(st, st, t.pick(5_000), t.pick(2) == 0)
+
+    // Fuzz raw parser inputs safely (must never trap/panic)
+    let tokens: [str; 12] = ["BENCH ", "wl ", "272.1 ", "ns/iter\n", "11,565 ", "µs\n", "median ns/iter\n---\n", "target a lines echo ok\n", "runs 3\n", "\x1b[31m", "bad", "{\"targets\":[]}"]
+    let raw: str = ""
+    let steps: u64 = t.pick(16)
+    for _ in 0..steps {
+        raw.push(tokens[t.pick(12)])
+    }
+    let _ = parse_blood_bench_output(raw)
+    let _ = parse_bench_lines(raw)
+    let _ = try parse_suite_config(raw)
+    let _ = try parse_baseline_json(raw)
+
+    // Structured JSON roundtrip invariant
+    let target: TargetSummary = TargetSummary {
+        label: "fuzz_t",
+        workloads: [WorkloadResult { workload: "w", stats: st }],
+    }
+    let rep: ComparisonReport = build_comparison_report(.Some("fuzz_t"), n, 0, [target.clone()], [], .None, 1_000, true)
+    let js: str = render_json(rep)
+    let back: Vec<TargetSummary> = parse_baseline_json(js)?
+    assert back == [target]
+    let md: str = render_markdown_table(rep)
+    assert contains_substr(md, "### Methodology & Caveats")
+    let _ = seed
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "blood_bench_compare"
+    version: "0.1.0"
+    entry: "blood_bench_compare.main"
+    caps: [.Fs, .Process, .Env, .Stdio]
+}

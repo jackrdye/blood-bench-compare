@@ -1,0 +1,371 @@
+namespace blood_bench_compare
+
+/// Tracks which numeric run parameters were explicitly set via CLI flags (taking precedence over `--config`).
+@derive(Copy, Eq, Show)
+pub struct CliOverrides {
+    pub runs: bool
+    pub warmup: bool
+    pub timeout: bool
+}
+
+/// Complete CLI run configuration.
+@derive(Eq, Show)
+pub struct RunConfig {
+    pub config_path: Option<str>
+    pub targets: Vec<TargetSpec>
+    pub reference: Option<str>
+    pub runs: u64
+    pub warmup: u64
+    pub timeout_secs: u64
+    pub emit_markdown: bool
+    pub json_out: Option<str>
+    pub save_baseline: Option<str>
+    pub baseline_path: Option<str>
+    pub max_regression_bps: u64
+    pub check_iqr_overlap: bool
+    pub caveats: Vec<str>
+}
+
+/// Parses `--cmd <label>=<command>` or `--cmd <label>:<blood|lines|auto>=<command>`.
+pub fn parse_cmd_spec(raw: str) -> TargetSpec fails { Error } {
+    let b: [u8] = raw
+    let eq_idx: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '=' {
+            eq_idx = .Some(i)
+            break
+        }
+    }
+    let eq: u64 = match eq_idx {
+        .Some(i) => i
+        .None => fail Error.InvalidArgs("invalid --cmd '$raw' (expected <label>=<command>)")
+    }
+    let lhs: str = raw[0..eq].trim()
+    let cmd: str = raw[(eq + 1)..b.len()].trim()
+    if lhs.is_empty() || cmd.is_empty() {
+        fail Error.InvalidArgs("invalid --cmd '$raw' (label and command must be non-empty)")
+    }
+
+    let lb: [u8] = lhs
+    let colon_idx: Option<u64> = .None
+    for i in 0..lb.len() {
+        if lb[i] == ':' {
+            colon_idx = .Some(i)
+            break
+        }
+    }
+    match colon_idx {
+        .None => TargetSpec {
+            label: lhs,
+            format: OutputFormat.Auto,
+            command: cmd,
+        }
+        .Some(ci) => {
+            let label: str = lhs[0..ci].trim()
+            let fmt_s: str = lhs[(ci + 1)..lb.len()].trim()
+            if label.is_empty() || fmt_s.is_empty() {
+                fail Error.InvalidArgs("invalid --cmd '$raw' (expected <label>:<format>=<command>)")
+            }
+            let fmt: OutputFormat = parse_output_format(fmt_s)?
+            TargetSpec {
+                label,
+                format: fmt,
+                command: cmd,
+            }
+        }
+    }
+}
+
+/// Aggregates parsed samples across multiple measured runs into a `TargetSummary`.
+pub fn aggregate_target_samples(label: str, sample_runs: [Vec<BenchSample>]) -> TargetSummary fails { Error } {
+    let names: Vec<str> = []
+    let series: Vec<Vec<u64>> = []
+    let single_p95: Vec<Option<u64>> = []
+
+    for run_samples in sample_runs {
+        for s in run_samples {
+            let found: Option<u64> = .None
+            for i in 0..names.len() {
+                if names[i] == s.workload {
+                    found = .Some(i)
+                    break
+                }
+            }
+            match found {
+                .Some(idx) => {
+                    series[idx].push(s.median_ns_x10)
+                }
+                .None => {
+                    names.push(s.workload.clone())
+                    series.push([s.median_ns_x10])
+                    single_p95.push(s.p95_ns_x10)
+                }
+            }
+        }
+    }
+
+    if names.is_empty() {
+        fail Error.CommandFailed("target '$label' produced zero parseable benchmark samples")
+    }
+
+    let workloads: Vec<WorkloadResult> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        let st: SampleStats = compute_stats(series[i])?
+        if st.count == 1 {
+            match single_p95[i] {
+                .Some(p) => {
+                    if p > st.median_ns {
+                        st.p95_ns = p
+                    }
+                }
+                .None => {}
+            }
+        }
+        workloads.push(WorkloadResult {
+            workload: names[i].clone(),
+            stats: st,
+        })
+    }
+    TargetSummary {
+        label: label.clone(),
+        workloads,
+    }
+}
+
+/// Merges a parsed `SuiteConfig` into a CLI `RunConfig` (CLI flags override config defaults).
+pub fn merge_config(
+    raw_cfg: RunConfig,
+    suite: SuiteConfig,
+    overrides: CliOverrides,
+) -> RunConfig fails { Error } {
+    let cfg: RunConfig = raw_cfg.clone()
+    let merged_targets: Vec<TargetSpec> = []
+    for t in suite.targets {
+        merged_targets.push(t.clone())
+    }
+    for t in cfg.targets {
+        for existing in merged_targets {
+            if existing.label == t.label {
+                fail Error.InvalidArgs("duplicate target label '${t.label}'")
+            }
+        }
+        merged_targets.push(t.clone())
+    }
+    cfg.targets = merged_targets
+
+    if cfg.reference.is_none() {
+        cfg.reference = suite.reference.clone()
+    }
+    if !overrides.runs {
+        match suite.runs {
+            .Some(r) => { cfg.runs = r }
+            .None => {}
+        }
+    }
+    if !overrides.warmup {
+        match suite.warmup {
+            .Some(w) => { cfg.warmup = w }
+            .None => {}
+        }
+    }
+    if !overrides.timeout {
+        match suite.timeout_secs {
+            .Some(t) => { cfg.timeout_secs = t }
+            .None => {}
+        }
+    }
+    let merged_caveats: Vec<str> = []
+    for c in suite.caveats {
+        merged_caveats.push(c.clone())
+    }
+    for c in cfg.caveats {
+        merged_caveats.push(c.clone())
+    }
+    cfg.caveats = merged_caveats
+    cfg
+}
+
+/// Builds a `std.sys.Command` executing `command` via `/bin/sh -c` with an explicit timeout.
+pub fn build_shell_command(command: str, timeout_secs: u64) -> std.sys.Command {
+    std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", command.clone()],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_secs * 1_000_000_000,
+    }
+}
+
+priv fn path_parent(path: str) -> Option<str> {
+    let b: [u8] = path
+    let last_slash: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(0) => .Some("/")
+        .Some(idx) => .Some(path[0..idx].clone())
+        .None => .None
+    }
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { Error } {
+    match path_parent(path) {
+        .Some(parent) => {
+            if !parent.is_empty() && parent != "." {
+                std.sys.Fs.make_dir_all(parent) catch { e => fail Error.Io("mkdir failed for $parent: $e") }
+            }
+        }
+        .None => {}
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate) catch {
+        e => fail Error.Io("open failed for $path: $e")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content) catch {
+        e => fail Error.Io("write failed for $path: $e")
+    }
+}
+
+priv fn run_single_invocation(target: TargetSpec, timeout_secs: u64) -> str needs { std.sys.Process } fails { Error } {
+    let cmd: std.sys.Command = build_shell_command(target.command, timeout_secs)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd) catch {
+        e => fail Error.CommandFailed("failed to spawn target '${target.label}': $e")
+    }
+    if out.timed_out {
+        fail Error.CommandFailed("target '${target.label}' timed out after ${timeout_secs}s")
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !ok {
+        fail Error.CommandFailed("target '${target.label}' failed: ${out.stderr.trim()}")
+    }
+    out.stdout
+}
+
+/// Pure validation of a merged `RunConfig` before spawning any subprocesses.
+pub fn validate_run_config(config: RunConfig) fails { Error } {
+    if config.targets.is_empty() {
+        fail Error.InvalidArgs("no benchmark targets provided (use --cmd <label>=<command> or --config <path>)")
+    }
+    if config.runs == 0 {
+        fail Error.InvalidArgs("--runs must be >= 1")
+    }
+    if config.timeout_secs == 0 || config.timeout_secs > 86_400 {
+        fail Error.InvalidArgs("--timeout must be in 1..=86400 seconds")
+    }
+    match config.reference {
+        .Some(ref_label) => {
+            let exists: bool = for t in config.targets {
+                if t.label == ref_label {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                fail Error.InvalidArgs("--reference '$ref_label' does not match any configured target")
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Executes the configured benchmark suite, renders Markdown/JSON outputs, optionally
+/// saves or checks a baseline, and returns `(report, exit_code)`.
+pub fn execute_run(
+    raw_cfg: RunConfig,
+    overrides: CliOverrides,
+) -> (ComparisonReport, u8)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Error }
+{
+    let cfg: RunConfig = raw_cfg.clone()
+    match cfg.config_path {
+        .Some(path) => {
+            let text: str = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => fail Error.Io("failed to read config '$path'")
+                std.Malformed { .. } => fail Error.Io("non-UTF-8 config file '$path'")
+            }
+            let suite: SuiteConfig = parse_suite_config(text)?
+            cfg = merge_config(cfg, suite, overrides)?
+        }
+        .None => {}
+    }
+    validate_run_config(cfg)?
+
+    let baseline_opt: Option<Vec<TargetSummary>> = match cfg.baseline_path {
+        .Some(bp) => {
+            let btext: str = std.sys.Fs.read_text(bp) catch {
+                std.sys.IoError { .. } => fail Error.Io("failed to read baseline '$bp'")
+                std.Malformed { .. } => fail Error.Io("non-UTF-8 baseline file '$bp'")
+            }
+            .Some(parse_baseline_json(btext)?)
+        }
+        .None => .None
+    }
+
+    let summaries: Vec<TargetSummary> = Vec.with_capacity(cfg.targets.len())
+    for target in cfg.targets {
+        for _ in 0..cfg.warmup {
+            let _ = run_single_invocation(target, cfg.timeout_secs)?
+        }
+        let sample_runs: Vec<Vec<BenchSample>> = Vec.with_capacity(cfg.runs)
+        for _ in 0..cfg.runs {
+            let stdout: str = run_single_invocation(target, cfg.timeout_secs)?
+            sample_runs.push(parse_bench_output(stdout, target.format))
+        }
+        summaries.push(aggregate_target_samples(target.label, sample_runs)?)
+    }
+
+    let rep: ComparisonReport = build_comparison_report(
+        cfg.reference,
+        cfg.runs,
+        cfg.warmup,
+        summaries,
+        cfg.caveats,
+        baseline_opt,
+        cfg.max_regression_bps,
+        cfg.check_iqr_overlap,
+    )
+
+    let json_stdout: bool = match cfg.json_out {
+        .Some(p) => p == "-"
+        .None => false
+    }
+    let json_payload: str = render_json(rep)
+
+    match cfg.save_baseline {
+        .Some(path) => write_text_file(path, json_payload)?
+        .None => {}
+    }
+
+    match cfg.json_out {
+        .Some(path) => {
+            if path == "-" {
+                std.sys.Stdio.write_out(json_payload) catch { e => fail Error.Io("$e") }
+            } else {
+                write_text_file(path, json_payload)?
+            }
+        }
+        .None => {}
+    }
+
+    if cfg.emit_markdown || !json_stdout {
+        let md: str = render_markdown_table(rep)
+        if json_stdout {
+            std.sys.Stdio.eprintln(md)
+        } else {
+            std.sys.Stdio.write_out(md) catch { e => fail Error.Io("$e") }
+        }
+    }
+
+    let exit_code: u8 = if has_regressions(rep.regressions) { 1u8 } else { 0u8 }
+    (rep, exit_code)
+}

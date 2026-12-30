@@ -1,0 +1,85 @@
+namespace blood_bench_compare
+
+/// Benchmarks exact integer quantile & summary statistics over 64 unsorted nanosecond timings.
+pub fn bench_compute_stats_64(mut b: std.perf.Bencher) -> u64 {
+    let samples: Vec<u64> = Vec.with_capacity(64)
+    for i in 0..64 {
+        samples.push(((i * 37 + 13) % 64) * 125 + 2_500)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        match try compute_stats(samples) {
+            .Ok(st) => { acc += st.median_ns + st.p95_ns + st.mean_ns }
+            .Err(_) => assert false
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks parsing a multi-row `blood bench` table (mixed units and comma-formatted numbers).
+pub fn bench_parse_blood_bench_table(mut b: std.perf.Bencher) -> u64 {
+    let raw: str = """
+name                                     median ns/iter  p95 ns/iter  peak RSS
+------------------------------------------------------------------------------
+blood_fix.bench_decode_new_order_single           272.1        285.6   1.7 MiB
+blood_ledger.bench_post_batch_100                11,565       12,410   2.1 MiB
+blood_iso20022.bench_parse_pacs008                2,840        3,120   2.4 MiB
+blood_wal.bench_roundtrip_100                    52,300       55,100   1.9 MiB
+bench: 4 benchmarks (-O3)
+"""
+    let acc: u64 = 0
+    while b.step() {
+        let rows: Vec<BenchSample> = parse_blood_bench_output(raw)
+        acc += rows.len()
+        for r in rows {
+            acc += r.median_ns_x10
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks rendering a 2-target Markdown table plus Methodology & Caveats.
+pub fn bench_render_markdown_report(mut b: std.perf.Bencher) -> u64 {
+    let t_rust: TargetSummary = TargetSummary {
+        label: "rust",
+        workloads: [
+            WorkloadResult { workload: "decode", stats: SampleStats { count: 5, min_ns: 2_300, p25_ns: 2_350, median_ns: 2_400, p75_ns: 2_450, p95_ns: 2_510, p99_ns: 2_520, max_ns: 2_520, iqr_ns: 100, mean_ns: 2_404 } },
+            WorkloadResult { workload: "wal_100", stats: SampleStats { count: 5, min_ns: 480_000, p25_ns: 490_000, median_ns: 500_000, p75_ns: 510_000, p95_ns: 525_000, p99_ns: 530_000, max_ns: 530_000, iqr_ns: 20_000, mean_ns: 501_000 } },
+        ],
+    }
+    let t_blood: TargetSummary = TargetSummary {
+        label: "blood",
+        workloads: [
+            WorkloadResult { workload: "decode", stats: SampleStats { count: 5, min_ns: 2_650, p25_ns: 2_700, median_ns: 2_721, p75_ns: 2_780, p95_ns: 2_856, p99_ns: 2_890, max_ns: 2_890, iqr_ns: 80, mean_ns: 2_740 } },
+            WorkloadResult { workload: "wal_100", stats: SampleStats { count: 5, min_ns: 515_000, p25_ns: 520_000, median_ns: 523_000, p75_ns: 535_000, p95_ns: 545_000, p99_ns: 550_000, max_ns: 550_000, iqr_ns: 15_000, mean_ns: 527_000 } },
+        ],
+    }
+    let rep: ComparisonReport = build_comparison_report(.Some("rust"), 5, 1, [t_rust, t_blood], ["Single-threaded -O3 build."], .None, 1_000, true)
+    let acc: u64 = 0
+    while b.step() {
+        let md: str = render_markdown_table(rep)
+        acc += md.len()
+    }
+    acc.black_box()
+}
+
+/// Benchmarks JSON baseline serialization and zero-dependency roundtrip parsing.
+pub fn bench_json_baseline_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let t_blood: TargetSummary = TargetSummary {
+        label: "blood",
+        workloads: [
+            WorkloadResult { workload: "decode", stats: SampleStats { count: 5, min_ns: 2_650, p25_ns: 2_700, median_ns: 2_721, p75_ns: 2_780, p95_ns: 2_856, p99_ns: 2_890, max_ns: 2_890, iqr_ns: 80, mean_ns: 2_740 } },
+            WorkloadResult { workload: "wal_100", stats: SampleStats { count: 5, min_ns: 515_000, p25_ns: 520_000, median_ns: 523_000, p75_ns: 535_000, p95_ns: 545_000, p99_ns: 550_000, max_ns: 550_000, iqr_ns: 15_000, mean_ns: 527_000 } },
+        ],
+    }
+    let rep: ComparisonReport = build_comparison_report(.Some("blood"), 5, 1, [t_blood], [], .None, 1_000, true)
+    let acc: u64 = 0
+    while b.step() {
+        let js: str = render_json(rep)
+        match try parse_baseline_json(js) {
+            .Ok(parsed) => { acc += parsed.len() + js.len() }
+            .Err(_) => assert false
+        }
+    }
+    acc.black_box()
+}
