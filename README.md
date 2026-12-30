@@ -1,10 +1,32 @@
-# `blood-bench-compare`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-bench-compare — Single-binary pure-Blood cross-language benchmark runner & CI regression gate" width="100%" />
+  </picture>
+</div>
 
-**Universal, zero-float cross-language benchmark comparison and fail-closed CI regression gate — compiled to a single 574 KB native binary written 100% in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>Single-binary pure-Blood cross-language benchmark runner &amp; CI regression gate.</strong>
+</p>
 
-> **Pre-alpha status:** Built and verified on **Blood `0.0.28`**, an early pre-alpha compiler/toolchain. APIs, CLI flags, and baseline JSON schemas may evolve before `1.0.0`.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-%5B.Fs%2C%20.Process%2C%20.Env%2C%20.Stdio%5D-30363d?style=flat-square" alt="caps: [.Fs, .Process, .Env, .Stdio]" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-92.06%25-238636?style=flat-square" alt="Mutation kill rate 92.06%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Zero third-party dependencies and zero Python runtime requirements. Runs `blood bench`, Rust, Go, C, Zig, Python, or any script emitting `BENCH <workload> <value> <unit>` lines, computes exact 128-bit integer quantiles (`min`, `p25`, `median`, `p75`, `p95`, `p99`, `max`, `IQR`, `mean`), scaled ratios (`1.13x`), and signed basis-point deltas (`+12.50%`), renders honest Markdown tables with **Methodology & Caveats**, and fails closed on regressions or missing workloads.
+<p align="center">
+  <a href="#worked-demo-cross-language-table--fail-closed-regression-gate">Demo</a> ·
+  <a href="#build--install">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#architecture--pure-core">Architecture</a> ·
+  <a href="https://github.com/jackrdye?tab=repositories">All Blood Tools</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: Cross-Language Table + Fail-Closed Regression Gate
 
