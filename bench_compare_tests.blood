@@ -4,6 +4,7 @@ test "stats: exact percentiles, 128-bit arithmetic boundaries, ratios, deltas, a
     assert (try compute_stats([])) is .Err(Error.EmptySamples)
     assert format_error(Error.EmptySamples) == "cannot compute statistics over an empty sample set"
     assert format_error(Error.InvalidInput("bad")) == "bad"
+    assert format_error(Error.InvalidBaseline("bad_base")) == "bad_base"
     assert format_error(Error.InvalidArgs("arg")) == "arg"
     assert format_error(Error.Io("io")) == "io"
     assert format_error(Error.CommandFailed("cmd")) == "cmd"
@@ -167,6 +168,7 @@ test "stats: regression detection verdicts, exact thresholds, count==2, and touc
     assert verdict_name(RegressionVerdict.Improved) == "improved"
     assert verdict_name(RegressionVerdict.Noise) == "noise"
     assert verdict_name(RegressionVerdict.Regressed) == "regressed"
+    assert verdict_name(RegressionVerdict.Missing) == "missing"
 }
 
 test "parser: duration units, ANSI/CRLF/ws helpers, blood bench tables, BENCH lines, and config" {
@@ -257,36 +259,64 @@ bench: 2 benchmarks (-O3)
     assert hdr_s[0].workload == "probe.bench_probe_add" && hdr_s[0].median_ns_x10 == 5 && hdr_s[0].p95_ns_x10 == .Some(6)
     assert hdr_s[1].workload == "pkg.bench_exact3" && hdr_s[1].median_ns_x10 == 2_721 && hdr_s[1].p95_ns_x10 == .Some(2_856)
 
-    // Header-unit tables with us/ms/s headers
-    let hdr_us: str = "name  median µs/iter  p95 µs/iter\n===\nwl_a  4.50\n"
+    // Header-unit tables with us/ms/s headers (requiring numeric median & p95 columns)
+    let hdr_us: str = "name  median µs/iter  p95 µs/iter\n===\nwl_a  4.50  5.10\n"
     let us_s: Vec<BenchSample> = parse_blood_bench_output(hdr_us)
-    assert us_s.len() == 1 && us_s[0].median_ns_x10 == 45_000 && us_s[0].p95_ns_x10.is_none()
-    let hdr_ms: str = "name  median ms/iter\n---\nwl_b  2.0\n"
+    assert us_s.len() == 1 && us_s[0].median_ns_x10 == 45_000 && us_s[0].p95_ns_x10 == .Some(51_000)
+    let hdr_ms: str = "name  median ms/iter  p95 ms/iter\n---\nwl_b  2.0  2.4\n"
     assert parse_blood_bench_output(hdr_ms)[0].median_ns_x10 == 20_000_000
-    let hdr_sec: str = "name  median s/iter\n---\nwl_c  1.5\n"
+    let hdr_sec: str = "name  median s/iter  p95 s/iter\n---\nwl_c  1.5  1.8\n"
     assert parse_blood_bench_output(hdr_sec)[0].median_ns_x10 == 15_000_000_000
 
-    // Generic BENCH lines + Auto dispatch (including short BENCH line and 4-tok non-BENCH line)
+    // Finding 2 regression tests:
+    // 1) Row containing "median" in workload name is NOT misdetected as a header
+    let med_name_inline: str = "pkg.bench_median 100 ns/iter 200 ns/iter\n"
+    let mn_s: Vec<BenchSample> = parse_blood_bench_output(med_name_inline)
+    assert mn_s.len() == 1
+    assert mn_s[0].workload == "pkg.bench_median" && mn_s[0].median_ns_x10 == 1_000 && mn_s[0].p95_ns_x10 == .Some(2_000)
+
+    // 2) Header-unit mode rejects spurious diagnostic lines like `warning: 3 samples discarded`
+    //    and 2-token lines lacking numeric p95, while accepting `pkg.bench_median` rows
+    let noisy_hdr_tbl: str = """
+foo median ns/iter p95 ns/iter
+ignored_before_real_header 10 20
+name                   median ns/iter  p95 ns/iter  peak RSS
+------------------------------------------------------------
+warning: 3 samples discarded
+note: 12.5
+pkg.bench_median                100.0        200.0   1.7 MiB
+bench: 1 benchmarks (-O3)
+"""
+    let noisy_s: Vec<BenchSample> = parse_blood_bench_output(noisy_hdr_tbl)
+    assert noisy_s.len() == 1
+    assert noisy_s[0].workload == "pkg.bench_median" && noisy_s[0].median_ns_x10 == 1_000 && noisy_s[0].p95_ns_x10 == .Some(2_000)
+
+    // Generic BENCH lines + Auto dispatch
     let lines_out: str = """
 starting harness...
-BENCH short 10
 OTHER wl 10 ns
 BENCH wal_roundtrip_100 52300 ns
 BENCH decode_0100 272.0 ns 289.5 ns
 BENCH parse_pacs008 2.84 us
-BENCH bad_unit 10 fortnights
 done.
 """
-    let ls: Vec<BenchSample> = parse_bench_lines(lines_out)
+    let ls: Vec<BenchSample> = parse_bench_lines(lines_out)?
     assert ls.len() == 3
     assert ls[0].workload == "wal_roundtrip_100" && ls[0].median_ns_x10 == 523_000 && ls[0].p95_ns_x10.is_none()
     assert ls[1].workload == "decode_0100" && ls[1].median_ns_x10 == 2_720 && ls[1].p95_ns_x10 == .Some(2_895)
     assert ls[2].workload == "parse_pacs008" && ls[2].median_ns_x10 == 28_400
 
-    assert parse_bench_output(lines_out, OutputFormat.Auto).len() == 3
-    assert parse_bench_output(lines_out, OutputFormat.Lines).len() == 3
-    assert parse_bench_output(header_tbl, OutputFormat.Auto).len() == 2
-    assert parse_bench_output(header_tbl, OutputFormat.Blood).len() == 2
+    assert parse_bench_output(lines_out, OutputFormat.Auto)?.len() == 3
+    assert parse_bench_output(lines_out, OutputFormat.Lines)?.len() == 3
+    assert parse_bench_output(header_tbl, OutputFormat.Auto)?.len() == 2
+    assert parse_bench_output(header_tbl, OutputFormat.Blood)?.len() == 2
+
+    // Finding 3 parser regression tests: malformed BENCH lines fail cleanly (never silently dropped)
+    assert (try parse_bench_lines("BENCH x N/A ns\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_bench_lines("BENCH short 10\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_bench_lines("BENCH bad_unit 10 fortnights\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_bench_lines("BENCH x 10 ns N/A ns\n")) is .Err(Error.InvalidInput(_))
+    assert (try parse_bench_output("BENCH x N/A ns\n", OutputFormat.Auto)) is .Err(Error.InvalidInput(_))
 
     // Declarative bench.conf config parser (including exact timeout 86400 boundary)
     let conf_text: str = """
@@ -361,6 +391,7 @@ test "report: Markdown 3-target rendering, JSON baseline roundtrip, escaping, an
         true,
     )
     assert base_rep.regressions.is_empty() && !has_regressions(base_rep.regressions)
+    assert !should_fail_regression_gate(base_rep)
 
     // Verify 3-target Markdown header & alignment columns (kills i != ri -> i == ri!)
     let md: str = render_markdown_table(base_rep)
@@ -380,23 +411,25 @@ test "report: Markdown 3-target rendering, JSON baseline roundtrip, escaping, an
     let parsed_targets: Vec<TargetSummary> = parse_baseline_json(js)?
     assert parsed_targets == [t_rust.clone(), t_blood.clone(), t_go]
 
-    // Pass-only regression check kills `== -> !=` in has_regressions
+    // Pass-only regression check (matching baseline) kills `== -> !=` in has_regressions
     let pass_rep: ComparisonReport = build_comparison_report(
         .Some("rust"),
         3,
         0,
         [t_rust.clone()],
         [],
-        .Some(parsed_targets.clone()),
+        .Some([t_rust.clone()]),
         10,
         true,
     )
     assert pass_rep.regressions.len() == 2
+    assert count_matched_regressions(pass_rep.regressions) == 2
     assert !has_regressions(pass_rep.regressions)
+    assert !should_fail_regression_gate(pass_rep)
     let pass_md: str = render_markdown_table(pass_rep)
     assert contains_substr(pass_md, "(threshold: +0.10%)")
 
-    // Regression run with 3 regression entries verifies exact JSON commas between regression entries
+    // Regression run with matched + missing baseline entries verifies Regressed & Missing verdicts + JSON commas
     let t_blood_slow: TargetSummary = TargetSummary {
         label: "blood",
         workloads: [
@@ -407,28 +440,101 @@ test "report: Markdown 3-target rendering, JSON baseline roundtrip, escaping, an
         .Some("rust"),
         3,
         0,
-        [t_rust, t_blood_slow],
+        [t_rust.clone(), t_blood_slow],
         [],
-        .Some(parsed_targets),
+        .Some(parsed_targets.clone()),
         1_000,
         true,
     )
-    assert reg_rep.regressions.len() == 3
+    assert reg_rep.regressions.len() == 5
+    assert count_matched_regressions(reg_rep.regressions) == 3
     assert has_regressions(reg_rep.regressions)
+    assert should_fail_regression_gate(reg_rep)
     assert reg_rep.regressions[0].verdict == RegressionVerdict.Pass
     assert reg_rep.regressions[1].verdict == RegressionVerdict.Pass
     assert reg_rep.regressions[2].verdict == RegressionVerdict.Regressed
     assert reg_rep.regressions[2].delta_bps == .Some(2_000i64)
+    assert reg_rep.regressions[3].target == "blood" && reg_rep.regressions[3].workload == "only_blood"
+    assert reg_rep.regressions[3].verdict == RegressionVerdict.Missing && reg_rep.regressions[3].current_median_ns_x10.is_none()
+    assert reg_rep.regressions[4].target == "go" && reg_rep.regressions[4].workload == "decode"
+    assert reg_rep.regressions[4].verdict == RegressionVerdict.Missing && reg_rep.regressions[4].current_median_ns_x10.is_none()
 
     let reg_js: str = render_json(reg_rep)
     assert contains_substr(reg_js, "    },\n    {\n      \"target\": \"blood\"")
+    assert contains_substr(reg_js, "\"current_median_ns_x10\": null")
+    assert contains_substr(reg_js, "\"verdict\": \"missing\"")
     assert !contains_substr(reg_js, "    },\n  ]\n}")
     assert parse_baseline_json(reg_js)?.len() == 2
 
     let reg_md: str = render_markdown_table(reg_rep)
     assert contains_substr(reg_md, "### Baseline Regression Check (threshold: +10.00%)")
     assert contains_substr(reg_md, "| blood | `decode` | 226.0 ns | 271.2 ns | +20.00% | regressed |")
+    assert contains_substr(reg_md, "| blood | `only_blood` | 50.0 ns | — | N/A | missing |")
+    assert contains_substr(reg_md, "| go | `decode` | 300.0 ns | — | N/A | missing |")
     assert contains_substr(reg_md, "Cross-language timings are sensitive")
+
+    // Finding 1 regression tests: fail-closed when baseline workload is renamed/dropped or baseline is empty
+    let renamed_cur: TargetSummary = TargetSummary {
+        label: "a",
+        workloads: [WorkloadResult { workload: "y", stats: compute_stats([1_000, 1_000, 1_000])? }],
+    }
+    let renamed_base: TargetSummary = TargetSummary {
+        label: "a",
+        workloads: [WorkloadResult { workload: "x", stats: compute_stats([1_000, 1_000, 1_000])? }],
+    }
+    let renamed_rep: ComparisonReport = build_comparison_report(
+        .None,
+        3,
+        0,
+        [renamed_cur.clone()],
+        [],
+        .Some([renamed_base]),
+        1_000,
+        true,
+    )
+    assert renamed_rep.regressions.len() == 1
+    assert renamed_rep.regressions[0].target == "a" && renamed_rep.regressions[0].workload == "x"
+    assert renamed_rep.regressions[0].verdict == RegressionVerdict.Missing
+    assert count_matched_regressions(renamed_rep.regressions) == 0
+    assert has_regressions(renamed_rep.regressions)
+    assert should_fail_regression_gate(renamed_rep)
+
+    // Empty baseline with --baseline supplied must fail closed (matched count == 0)
+    let empty_base_rep: ComparisonReport = build_comparison_report(
+        .None,
+        3,
+        0,
+        [renamed_cur],
+        [],
+        .Some([]),
+        1_000,
+        true,
+    )
+    assert empty_base_rep.regressions.is_empty()
+    assert count_matched_regressions(empty_base_rep.regressions) == 0
+    assert should_fail_regression_gate(empty_base_rep)
+    assert contains_substr(render_markdown_table(empty_base_rep), "No baseline workloads found to compare; regression gate fails closed.")
+
+    // Partial match with 1 Pass + 1 Missing fails closed
+    let partial_rep: ComparisonReport = build_comparison_report(
+        .None,
+        3,
+        0,
+        [TargetSummary {
+            label: "rust",
+            workloads: [WorkloadResult { workload: "decode", stats: compute_stats([2_000, 2_000, 2_000])? }],
+        }],
+        [],
+        .Some([t_rust]),
+        1_000,
+        true,
+    )
+    assert partial_rep.regressions.len() == 2
+    assert partial_rep.regressions[0].verdict == RegressionVerdict.Pass
+    assert partial_rep.regressions[1].verdict == RegressionVerdict.Missing
+    assert count_matched_regressions(partial_rep.regressions) == 1
+    assert has_regressions(partial_rep.regressions)
+    assert should_fail_regression_gate(partial_rep)
 
     // JSON serializer escaping + parser unescaping (all hex digits, UTF-8 0x7F/0x80/0x7FF/0x800, control chars)
     let tricky_rep: ComparisonReport = build_comparison_report(
@@ -464,7 +570,20 @@ test "report: Markdown 3-target rendering, JSON baseline roundtrip, escaping, an
     {
       "label": "x\\u007f\\u0080\\u07ff\\u0800\\u00aF\\u00Af\\u00FA\\u00fa\\b\\f\\/",
       "workloads": [
-        {"workload": "x", "median_ns_x10": 500, "extra": null}
+        {
+          "workload": "x",
+          "count": 1,
+          "min_ns_x10": 500,
+          "p25_ns_x10": 500,
+          "median_ns_x10": 500,
+          "p75_ns_x10": 500,
+          "p95_ns_x10": 500,
+          "p99_ns_x10": 500,
+          "max_ns_x10": 500,
+          "iqr_ns_x10": 0,
+          "mean_ns_x10": 500,
+          "extra": null
+        }
       ]
     }
   ]
@@ -506,6 +625,40 @@ test "report: Markdown 3-target rendering, JSON baseline roundtrip, escaping, an
     assert (try parse_baseline_json("{\"x\": nulx, \"targets\": []}")) is .Err(Error.InvalidInput(_))
     assert (try parse_baseline_json("{\"x\": -, \"targets\": []}")) is .Err(Error.InvalidInput(_))
     assert (try parse_baseline_json("{\"x\": @, \"targets\": []}")) is .Err(Error.InvalidInput(_))
+
+    // Finding 4 regression tests: corrupt baseline SampleStats invariants rejected with Error.InvalidBaseline
+    let corrupt_p75_gt_max: str = """
+{"targets":[{"label":"a","workloads":[{"workload":"x","count":3,"min_ns_x10":100,"p25_ns_x10":100,"median_ns_x10":100,"p75_ns_x10":1000,"p95_ns_x10":100,"p99_ns_x10":100,"max_ns_x10":100,"iqr_ns_x10":900,"mean_ns_x10":100}]}]}
+"""
+    assert (try parse_baseline_json(corrupt_p75_gt_max)) is .Err(Error.InvalidBaseline(_))
+    let corrupt_partial: str = """
+{"targets":[{"label":"a","workloads":[{"workload":"x","count":3,"median_ns_x10":100,"p25_ns_x10":100,"p75_ns_x10":1000,"max_ns_x10":100}]}]}
+"""
+    assert (try parse_baseline_json(corrupt_partial)) is .Err(Error.InvalidBaseline(_))
+    let valid_st: SampleStats = SampleStats { count: 1, min_ns: 100, p25_ns: 100, median_ns: 100, p75_ns: 100, p95_ns: 100, p99_ns: 100, max_ns: 100, iqr_ns: 0, mean_ns: 100 }
+    validate_sample_stats("ok", valid_st)?
+    let st_zero_cnt: SampleStats = valid_st.clone(); st_zero_cnt.count = 0
+    assert (try validate_sample_stats("c0", st_zero_cnt)) is .Err(Error.InvalidBaseline(_))
+    let st_min_gt_p25: SampleStats = valid_st.clone(); st_min_gt_p25.min_ns = 101
+    assert (try validate_sample_stats("b1", st_min_gt_p25)) is .Err(Error.InvalidBaseline(_))
+    let st_p25_gt_med: SampleStats = SampleStats { count: 3, min_ns: 100, p25_ns: 110, median_ns: 105, p75_ns: 120, p95_ns: 120, p99_ns: 120, max_ns: 120, iqr_ns: 10, mean_ns: 110 }
+    assert (try validate_sample_stats("b2", st_p25_gt_med)) is .Err(Error.InvalidBaseline(_))
+    let st_med_gt_p75: SampleStats = SampleStats { count: 3, min_ns: 100, p25_ns: 100, median_ns: 120, p75_ns: 110, p95_ns: 120, p99_ns: 120, max_ns: 120, iqr_ns: 10, mean_ns: 110 }
+    assert (try validate_sample_stats("b3", st_med_gt_p75)) is .Err(Error.InvalidBaseline(_))
+    let st_p75_gt_p95: SampleStats = SampleStats { count: 3, min_ns: 100, p25_ns: 100, median_ns: 100, p75_ns: 120, p95_ns: 115, p99_ns: 120, max_ns: 120, iqr_ns: 20, mean_ns: 110 }
+    assert (try validate_sample_stats("b4", st_p75_gt_p95)) is .Err(Error.InvalidBaseline(_))
+    let st_p95_gt_p99: SampleStats = SampleStats { count: 3, min_ns: 100, p25_ns: 100, median_ns: 100, p75_ns: 110, p95_ns: 120, p99_ns: 115, max_ns: 120, iqr_ns: 10, mean_ns: 110 }
+    assert (try validate_sample_stats("b5", st_p95_gt_p99)) is .Err(Error.InvalidBaseline(_))
+    let st_p99_gt_max: SampleStats = SampleStats { count: 3, min_ns: 100, p25_ns: 100, median_ns: 100, p75_ns: 110, p95_ns: 115, p99_ns: 125, max_ns: 120, iqr_ns: 10, mean_ns: 110 }
+    assert (try validate_sample_stats("b6", st_p99_gt_max)) is .Err(Error.InvalidBaseline(_))
+    let st_mean_lt_min: SampleStats = SampleStats { count: 3, min_ns: 100, p25_ns: 100, median_ns: 100, p75_ns: 110, p95_ns: 120, p99_ns: 120, max_ns: 120, iqr_ns: 10, mean_ns: 99 }
+    assert (try validate_sample_stats("b7", st_mean_lt_min)) is .Err(Error.InvalidBaseline(_))
+    let st_mean_gt_max: SampleStats = SampleStats { count: 3, min_ns: 100, p25_ns: 100, median_ns: 100, p75_ns: 110, p95_ns: 120, p99_ns: 120, max_ns: 120, iqr_ns: 10, mean_ns: 121 }
+    assert (try validate_sample_stats("b8", st_mean_gt_max)) is .Err(Error.InvalidBaseline(_))
+    let st_bad_iqr: SampleStats = SampleStats { count: 3, min_ns: 100, p25_ns: 100, median_ns: 105, p75_ns: 120, p95_ns: 120, p99_ns: 120, max_ns: 120, iqr_ns: 19, mean_ns: 110 }
+    assert (try validate_sample_stats("b9", st_bad_iqr)) is .Err(Error.InvalidBaseline(_))
+    let corrupt_zero_cnt: str = "{\"targets\":[{\"label\":\"a\",\"workloads\":[{\"workload\":\"x\",\"count\":0,\"min_ns_x10\":100,\"p25_ns_x10\":100,\"median_ns_x10\":100,\"p75_ns_x10\":100,\"p95_ns_x10\":100,\"p99_ns_x10\":100,\"max_ns_x10\":100,\"iqr_ns_x10\":0,\"mean_ns_x10\":100}]}]}"
+    assert (try parse_baseline_json(corrupt_zero_cnt)) is .Err(Error.InvalidBaseline(_))
 }
 
 test "runner & CLI: cmd specs, aggregation, config merge, validation, shell command, and CLI parsing" {
@@ -520,22 +673,59 @@ test "runner & CLI: cmd specs, aggregation, config merge, validation, shell comm
     assert (try parse_cmd_spec("lbl:=cmd")) is .Err(Error.InvalidArgs(_))
     assert (try parse_cmd_spec("lbl:bogus=cmd")) is .Err(Error.InvalidInput(_))
 
-    // Aggregation preserves single-run inner p95 only when > median and aggregates multi-run medians
+    // Aggregation preserves single-run inner p95 only when > median, maintains SampleStats invariants,
+    // and enforces complete workload consistency across multi-run measurements
     let single_run: TargetSummary = aggregate_target_samples("blood", [[
         BenchSample { workload: "decode", median_ns_x10: 2_721, p95_ns_x10: .Some(2_856) },
     ]])?
     assert single_run.workloads.len() == 1
     assert single_run.workloads[0].stats.median_ns == 2_721
     assert single_run.workloads[0].stats.p95_ns == 2_856
+    assert single_run.workloads[0].stats.p99_ns == 2_856
+    assert single_run.workloads[0].stats.max_ns == 2_856
+    validate_sample_stats("decode", single_run.workloads[0].stats)?
 
     let multi_run: TargetSummary = aggregate_target_samples("rust", [
-        [BenchSample { workload: "decode", median_ns_x10: 2_000, p95_ns_x10: .None }],
-        [BenchSample { workload: "decode", median_ns_x10: 2_200, p95_ns_x10: .None }],
-        [BenchSample { workload: "decode", median_ns_x10: 2_100, p95_ns_x10: .None }],
+        [
+            BenchSample { workload: "decode", median_ns_x10: 2_000, p95_ns_x10: .None },
+            BenchSample { workload: "encode", median_ns_x10: 1_000, p95_ns_x10: .None },
+        ],
+        [
+            BenchSample { workload: "encode", median_ns_x10: 1_200, p95_ns_x10: .None },
+            BenchSample { workload: "decode", median_ns_x10: 2_200, p95_ns_x10: .None },
+        ],
+        [
+            BenchSample { workload: "decode", median_ns_x10: 2_100, p95_ns_x10: .None },
+            BenchSample { workload: "encode", median_ns_x10: 1_100, p95_ns_x10: .None },
+        ],
     ])?
-    assert multi_run.workloads[0].stats.count == 3
-    assert multi_run.workloads[0].stats.median_ns == 2_100
+    assert multi_run.workloads.len() == 2
+    assert multi_run.workloads[0].stats.count == 3 && multi_run.workloads[0].stats.median_ns == 2_100
+    assert multi_run.workloads[1].stats.count == 3 && multi_run.workloads[1].stats.median_ns == 1_100
+
+    // Finding 3 multi-run regression tests: empty runs, workload dropout, or unexpected new workload fail cleanly
+    assert (try aggregate_target_samples("zero_runs", [])) is .Err(Error.CommandFailed(_))
     assert (try aggregate_target_samples("empty", [[]])) is .Err(Error.CommandFailed(_))
+    assert (try aggregate_target_samples("run2_empty", [
+        [BenchSample { workload: "x", median_ns_x10: 100, p95_ns_x10: .None }],
+        [],
+    ])) is .Err(Error.CommandFailed(_))
+    assert (try aggregate_target_samples("dropout", [
+        [
+            BenchSample { workload: "x", median_ns_x10: 100, p95_ns_x10: .None },
+            BenchSample { workload: "y", median_ns_x10: 200, p95_ns_x10: .None },
+        ],
+        [
+            BenchSample { workload: "x", median_ns_x10: 110, p95_ns_x10: .None },
+        ],
+    ])) is .Err(Error.CommandFailed(_))
+    assert (try aggregate_target_samples("unexpected_new", [
+        [BenchSample { workload: "x", median_ns_x10: 100, p95_ns_x10: .None }],
+        [
+            BenchSample { workload: "x", median_ns_x10: 110, p95_ns_x10: .None },
+            BenchSample { workload: "z", median_ns_x10: 300, p95_ns_x10: .None },
+        ],
+    ])) is .Err(Error.CommandFailed(_))
 
     // Pure RunConfig validation boundaries
     let valid_cfg: RunConfig = RunConfig {
@@ -656,7 +846,8 @@ test "seeded fuzz: stats, parsers, config, Markdown, and JSON baseline roundtrip
         raw.push(tokens[t.pick(12)])
     }
     let _ = parse_blood_bench_output(raw)
-    let _ = parse_bench_lines(raw)
+    let _ = try parse_bench_lines(raw)
+    let _ = try parse_bench_output(raw, OutputFormat.Auto)
     let _ = try parse_suite_config(raw)
     let _ = try parse_baseline_json(raw)
 

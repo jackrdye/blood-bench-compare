@@ -13,17 +13,17 @@
 | **Capability Isolation** | CLI: `[.Fs, .Process, .Env, .Stdio]` (zero `.Net`, zero `.Scheduler`; `.Env` is required by Blood `0.0.26` solely to read CLI arguments) · `stats.blood`, `parser.blood`, `report.blood`: **`needs {}`** |
 | **Checks & Lint** | `blood check --all-errors` (`ok: check`) · `blood lint` with `{"lexicon": true}` (**`0` lint findings**) |
 | **Test & Sanitizer Matrix** | 6/6 pass across VM (`--engine vm`), Native `-O3` (`--release --engine native`), `--release --guard=underflow`, and `--release --asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,293** structured cases, **81** corpus entries, **1,616** edges) |
-| **Mutation Testing ([`blood-mutants`](https://github.com/jackrdye/blood-mutants))** | **91.60% kill rate** (**360 / 393** killed, **0 unviable**, **0 timeouts**, 46.39s across 4 workers) |
-| **Native `-O3` Benchmarks** | `bench_compute_stats_64`: **1.56 us** · `bench_parse_blood_bench_table`: **1.61 us** · `bench_render_markdown_report`: **863.4 ns** · `bench_json_baseline_roundtrip`: **2.35 us** (1.7–1.8 MiB RSS) |
-| **Live Native CLI E2E** | Verified 574 KB `-O3` binary across `--version`, `--help`, 2-target `--cmd --markdown --save-baseline`, `--baseline --max-regression-pct 10` (exit `0` on pass, exit `1` on +24.95% regression), and live `--config` driving `blood bench` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,032** structured cases, **84** corpus entries, **1,597** edges) |
+| **Mutation Testing ([`blood-mutants`](https://github.com/jackrdye/blood-mutants))** | **92.06% kill rate** (**394 / 428** killed, **0 unviable**, **0 timeouts**, 51.45s across 4 workers) |
+| **Native `-O3` Benchmarks** | `bench_compute_stats_64`: **1.58 us** · `bench_parse_blood_bench_table`: **1.99 us** · `bench_render_markdown_report`: **877.4 ns** · `bench_json_baseline_roundtrip`: **2.31 us** (1.7–1.8 MiB RSS) |
+| **Live Native CLI E2E** | Verified 574 KB `-O3` binary across `--version`, `--help`, 2-target `--cmd --markdown --save-baseline`, fail-closed `--baseline --max-regression-pct 10` (exit `0` pass, exit `1` on regression / missing baseline workload / empty baseline, exit `2` on corrupt baseline / malformed `BENCH` / workload dropout), and live `--config` driving `blood bench` |
 
 ## Architecture & Pure Core
 
-- **`stats.blood` (`needs {}`, zero floats):** Exact 128-bit unsigned integer arithmetic (`U128`), `compute_stats` (`SampleStats { count, min_ns, p25_ns, median_ns, p75_ns, p95_ns, p99_ns, max_ns, iqr_ns, mean_ns }`), `ratio_x100` / `ratio_opt_x100`, `delta_bps`, `check_regression` (`Pass`, `Improved`, `Noise`, `Regressed`), `format_ns`, `format_ns_x10`, and `parse_pct_bps`.
-- **`parser.blood` (`needs {}`):** ANSI-safe parser for real Blood `0.0.26` `blood bench` tables (both header-unit tables and inline-unit rows with commas and `ns`/`us`/`µs`/`ms`/`s`), generic `BENCH <workload> <value> <unit>` lines, and declarative `bench.conf` files.
-- **`report.blood` (`needs {}`):** Honest Markdown comparison & regression table renderer with mandatory **Methodology & Caveats**, deterministic UTF-8 JSON serializer (`render_json`), and zero-dependency recursive-descent baseline JSON parser (`parse_baseline_json`).
-- **`runner.blood` + `main.blood` (thin CLI):** Executes warmups and measured runs via `/bin/sh -c` with explicit `timeout_ns`, aggregates multi-run medians, writes JSON/baseline files, and returns deterministic CI exit codes.
+- **`stats.blood` (`needs {}`, zero floats):** Exact 128-bit unsigned integer arithmetic (`U128`), `compute_stats` (`SampleStats { count, min_ns, p25_ns, median_ns, p75_ns, p95_ns, p99_ns, max_ns, iqr_ns, mean_ns }`), `ratio_x100` / `ratio_opt_x100`, `delta_bps`, `check_regression` (`Pass`, `Improved`, `Noise`, `Regressed`, `Missing`), `format_ns`, `format_ns_x10`, and `parse_pct_bps`.
+- **`parser.blood` (`needs {}`):** Strict ANSI-safe parser for real Blood `0.0.26` `blood bench` tables (header detection anchored to leading `name` + `median`, requiring numeric `median` and `p95` columns in header-unit mode to reject diagnostic lines, plus inline-unit rows with commas and `ns`/`us`/`µs`/`ms`/`s`), strict `BENCH <workload> <value> <unit>` lines (failing immediately on malformed values or units), and declarative `bench.conf` files.
+- **`report.blood` (`needs {}`):** Honest Markdown comparison & fail-closed regression table renderer (emitting explicit `missing` verdicts for any absent baseline `(target, workload)` and failing closed when zero baseline workloads match) with mandatory **Methodology & Caveats**, deterministic UTF-8 JSON serializer (`render_json`), and zero-dependency recursive-descent baseline JSON parser (`parse_baseline_json`) enforcing strict `SampleStats` distribution invariants (`Error.InvalidBaseline`).
+- **`runner.blood` + `main.blood` (thin CLI):** Executes warmups and measured runs via `/bin/sh -c` with explicit `timeout_ns`, aggregates multi-run medians while requiring full workload consistency across every measured run, writes JSON/baseline files, and returns deterministic fail-closed CI exit codes.
 
 ## Build & Install
 
@@ -66,7 +66,7 @@ Any benchmark harness can participate by printing `BENCH <workload> <value> <uni
   --max-regression-pct 10
 ```
 
-Exits `0` when all workloads pass (or stay within overlapping IQR noise) and exits `1` if any workload regresses beyond `+10.00%`.
+Exits `0` when all baseline workloads match and pass (or stay within overlapping IQR noise), and **fails closed** with exit `1` if any workload regresses beyond `+10.00%`, if any baseline `(target, workload)` is `missing` from the current run, or if zero baseline workloads match.
 
 ### 3. Declarative `bench.conf` suite file
 
@@ -131,9 +131,9 @@ target rust lines ./target/release/rust_bench
 
 ## Exit Codes
 
-- `0` — Run succeeded and no workload regressed past `--max-regression-pct`
-- `1` — One or more workloads classified as `regressed` against `--baseline`
-- `2` — Invalid CLI flags, malformed config/baseline file, I/O error, or benchmark command failure/timeout
+- `0` — Run succeeded and all baseline workloads matched without regressing past `--max-regression-pct`
+- `1` — Fail-closed regression gate triggered: one or more workloads classified as `regressed` or `missing` against `--baseline`, or zero baseline workloads matched
+- `2` — Invalid CLI flags, malformed config/baseline file (including impossible baseline `SampleStats` distributions), malformed `BENCH` line, multi-run workload dropout, I/O error, or benchmark command failure/timeout
 
 ## Local Verification
 

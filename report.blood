@@ -21,7 +21,7 @@ pub struct RegressionItem {
     pub target: str
     pub workload: str
     pub baseline_median_ns_x10: u64
-    pub current_median_ns_x10: u64
+    pub current_median_ns_x10: Option<u64>
     pub delta_bps: Option<i64>
     pub verdict: RegressionVerdict
 }
@@ -56,7 +56,9 @@ priv fn find_workload(workloads: [WorkloadResult], name: str) -> Option<u64> {
     .None
 }
 
-/// Evaluates every matching `(target, workload)` pair in `current` against `baseline`.
+/// Evaluates every matching `(target, workload)` pair in `current` against `baseline`,
+/// and emits `RegressionVerdict.Missing` for every `(target, workload)` in `baseline`
+/// absent from `current`.
 pub fn evaluate_regressions(
     current: [TargetSummary],
     baseline: [TargetSummary],
@@ -86,7 +88,7 @@ pub fn evaluate_regressions(
                                 target: cur_t.label.clone(),
                                 workload: cur_w.workload.clone(),
                                 baseline_median_ns_x10: base_w.stats.median_ns,
-                                current_median_ns_x10: cur_w.stats.median_ns,
+                                current_median_ns_x10: .Some(cur_w.stats.median_ns),
                                 delta_bps: dbps,
                                 verdict,
                             })
@@ -96,17 +98,68 @@ pub fn evaluate_regressions(
             }
         }
     }
+    for base_t in baseline {
+        match find_target(current, base_t.label) {
+            .None => {
+                for base_w in base_t.workloads {
+                    items.push(RegressionItem {
+                        target: base_t.label.clone(),
+                        workload: base_w.workload.clone(),
+                        baseline_median_ns_x10: base_w.stats.median_ns,
+                        current_median_ns_x10: .None,
+                        delta_bps: .None,
+                        verdict: RegressionVerdict.Missing,
+                    })
+                }
+            }
+            .Some(ci) => {
+                let cur_t: TargetSummary = current[ci]
+                for base_w in base_t.workloads {
+                    if find_workload(cur_t.workloads, base_w.workload).is_none() {
+                        items.push(RegressionItem {
+                            target: base_t.label.clone(),
+                            workload: base_w.workload.clone(),
+                            baseline_median_ns_x10: base_w.stats.median_ns,
+                            current_median_ns_x10: .None,
+                            delta_bps: .None,
+                            verdict: RegressionVerdict.Missing,
+                        })
+                    }
+                }
+            }
+        }
+    }
     items
 }
 
-/// Returns `true` if any item in `items` has verdict `RegressionVerdict.Regressed`.
+/// Returns `true` if any item in `items` has verdict `Regressed` or `Missing`.
 pub fn has_regressions(items: [RegressionItem]) -> bool {
     for it in items {
-        if it.verdict == RegressionVerdict.Regressed {
+        if it.verdict == RegressionVerdict.Regressed || it.verdict == RegressionVerdict.Missing {
             return true
         }
     }
     false
+}
+
+/// Counts matched baseline comparisons (all items except `RegressionVerdict.Missing`).
+pub fn count_matched_regressions(items: [RegressionItem]) -> u64 {
+    let matched: u64 = 0
+    for it in items {
+        if it.verdict != RegressionVerdict.Missing {
+            matched += 1
+        }
+    }
+    matched
+}
+
+/// Returns `true` when a baseline regression gate must fail closed: any `Regressed`
+/// or `Missing` workload, or zero matched comparisons when `--baseline` was supplied.
+pub fn should_fail_regression_gate(rep: ComparisonReport) -> bool {
+    if rep.max_regression_bps.is_none() {
+        return false
+    }
+    has_regressions(rep.regressions) || count_matched_regressions(rep.regressions) == 0
 }
 
 /// Builds a `ComparisonReport` and evaluates regressions when `baseline` is provided.
@@ -253,7 +306,7 @@ pub fn render_markdown_table(rep: ComparisonReport) -> str {
     }
 
     // Optional baseline regression check table
-    if !rep.regressions.is_empty() {
+    if !rep.regressions.is_empty() || rep.max_regression_bps.is_some() {
         out.push("\n### Baseline Regression Check")
         match rep.max_regression_bps {
             .Some(bps) => {
@@ -268,10 +321,18 @@ pub fn render_markdown_table(rep: ComparisonReport) -> str {
             .None => {}
         }
         out.push("\n\n")
-        out.push("| Target | Workload | Baseline (median) | Current (median) | Delta | Verdict |\n")
-        out.push("| :--- | :--- | ---: | ---: | ---: | :--- |\n")
-        for r in rep.regressions {
-            out.push("| ${r.target} | `${r.workload}` | ${format_ns_x10(r.baseline_median_ns_x10)} | ${format_ns_x10(r.current_median_ns_x10)} | ${format_delta_bps(r.delta_bps)} | ${verdict_name(r.verdict)} |\n")
+        if rep.regressions.is_empty() {
+            out.push("No baseline workloads found to compare; regression gate fails closed.\n")
+        } else {
+            out.push("| Target | Workload | Baseline (median) | Current (median) | Delta | Verdict |\n")
+            out.push("| :--- | :--- | ---: | ---: | ---: | :--- |\n")
+            for r in rep.regressions {
+                let cur_txt: str = match r.current_median_ns_x10 {
+                    .Some(v) => format_ns_x10(v)
+                    .None => "—"
+                }
+                out.push("| ${r.target} | `${r.workload}` | ${format_ns_x10(r.baseline_median_ns_x10)} | $cur_txt | ${format_delta_bps(r.delta_bps)} | ${verdict_name(r.verdict)} |\n")
+            }
         }
     }
 
@@ -419,8 +480,12 @@ pub fn render_json(rep: ComparisonReport) -> str {
             out.push(",\n      \"workload\": ")
             push_json_str(mut out, r.workload)
             out.push(",\n      \"baseline_median_ns_x10\": ${r.baseline_median_ns_x10},\n")
-            out.push("      \"current_median_ns_x10\": ${r.current_median_ns_x10},\n")
-            out.push("      \"delta_bps\": ")
+            out.push("      \"current_median_ns_x10\": ")
+            match r.current_median_ns_x10 {
+                .Some(v) => out.push("$v")
+                .None => out.push("null")
+            }
+            out.push(",\n      \"delta_bps\": ")
             match r.delta_bps {
                 .Some(v) => out.push("$v")
                 .None => out.push("null")
@@ -650,11 +715,33 @@ priv fn json_skip_value(mut c: JsonCursor, depth: u64) fails { Error } {
     }
 }
 
+/// Validates mathematical invariants of a loaded baseline `SampleStats` distribution.
+pub fn validate_sample_stats(workload: str, s: SampleStats) fails { Error } {
+    if s.count == 0 {
+        fail Error.InvalidBaseline("baseline workload '$workload' has count == 0")
+    }
+    if s.min_ns > s.p25_ns
+        || s.p25_ns > s.median_ns
+        || s.median_ns > s.p75_ns
+        || s.p75_ns > s.p95_ns
+        || s.p95_ns > s.p99_ns
+        || s.p99_ns > s.max_ns
+    {
+        fail Error.InvalidBaseline("baseline workload '$workload' violates quantile ordering")
+    }
+    if s.mean_ns < s.min_ns || s.mean_ns > s.max_ns {
+        fail Error.InvalidBaseline("baseline workload '$workload' mean out of [min, max] bounds")
+    }
+    if s.iqr_ns != s.p75_ns - s.p25_ns {
+        fail Error.InvalidBaseline("baseline workload '$workload' iqr_ns_x10 does not equal p75_ns_x10 - p25_ns_x10")
+    }
+}
+
 priv fn json_read_workload(mut c: JsonCursor) -> WorkloadResult fails { Error } {
     json_expect(mut c, '{')?
     let workload: str = ""
     let has_workload: bool = false
-    let count: u64 = 1
+    let count: u64 = 0
     let min_ns: u64 = 0
     let p25_ns: u64 = 0
     let median_ns: u64 = 0
@@ -715,20 +802,22 @@ priv fn json_read_workload(mut c: JsonCursor) -> WorkloadResult fails { Error } 
     if !has_workload || !has_median {
         fail Error.InvalidInput("baseline workload entry missing 'workload' or 'median_ns_x10'")
     }
+    let stats: SampleStats = SampleStats {
+        count,
+        min_ns,
+        p25_ns,
+        median_ns,
+        p75_ns,
+        p95_ns,
+        p99_ns,
+        max_ns,
+        iqr_ns,
+        mean_ns,
+    }
+    validate_sample_stats(workload, stats)?
     WorkloadResult {
         workload,
-        stats: SampleStats {
-            count,
-            min_ns,
-            p25_ns,
-            median_ns,
-            p75_ns,
-            p95_ns,
-            p99_ns,
-            max_ns,
-            iqr_ns,
-            mean_ns,
-        },
+        stats,
     }
 }
 

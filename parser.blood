@@ -280,7 +280,8 @@ priv fn is_divider_line(trimmed: str) -> bool {
 }
 
 priv fn detect_header_unit(line: str) -> Option<str> {
-    if !contains_substr(line, "median") {
+    let toks: Vec<str> = split_ws(line)
+    if toks.is_empty() || toks[0] != "name" || !contains_substr(line, "median") {
         return .None
     }
     if contains_substr(line, "ns/iter") {
@@ -358,26 +359,20 @@ pub fn parse_blood_bench_output(stdout: str) -> Vec<BenchSample> {
             continue
         }
 
-        // Case 2: header-derived unit (`<name> <val> [<p95_val>] ...`)
+        // Case 2: header-derived unit (`<name> <median_val> <p95_val> ...`)
         match header_unit {
             .Some(u) => {
-                match try parse_duration_ns_x10(toks[1], u) {
-                    .Ok(med) => {
-                        let p95: Option<u64> = if toks.len() >= 3 {
-                            match try parse_duration_ns_x10(toks[2], u) {
-                                .Ok(v) => .Some(v)
-                                .Err(_) => .None
-                            }
-                        } else {
-                            .None
+                if toks.len() >= 3 {
+                    match (try parse_duration_ns_x10(toks[1], u), try parse_duration_ns_x10(toks[2], u)) {
+                        (.Ok(med), .Ok(p95)) => {
+                            out.push(BenchSample {
+                                workload: name.clone(),
+                                median_ns_x10: med,
+                                p95_ns_x10: .Some(p95),
+                            })
                         }
-                        out.push(BenchSample {
-                            workload: name.clone(),
-                            median_ns_x10: med,
-                            p95_ns_x10: p95,
-                        })
+                        _ => {}
                     }
-                    .Err(_) => {}
                 }
             }
             .None => {}
@@ -388,44 +383,42 @@ pub fn parse_blood_bench_output(stdout: str) -> Vec<BenchSample> {
 
 /// Parses generic cross-language benchmark lines of the form:
 /// `BENCH <workload> <value> <unit>` (and optional trailing `<p95_value> <p95_unit>`).
-pub fn parse_bench_lines(stdout: str) -> Vec<BenchSample> {
+/// Fails on any `BENCH` line with missing columns, non-numeric duration, or unrecognized unit.
+pub fn parse_bench_lines(stdout: str) -> Vec<BenchSample> fails { Error } {
     let out: Vec<BenchSample> = []
     let clean: str = strip_ansi(stdout)
     let lines: Vec<str> = split_lines(clean)
     for line in lines {
-        let toks: Vec<str> = split_ws(line)
-        if toks.len() < 4 || toks[0] != "BENCH" {
+        let trimmed: str = line.trim()
+        let toks: Vec<str> = split_ws(trimmed)
+        if toks.is_empty() || toks[0] != "BENCH" {
             continue
         }
-        match try parse_duration_ns_x10(toks[2], toks[3]) {
-            .Ok(med) => {
-                let p95: Option<u64> = if toks.len() >= 6 && unit_scale_ns_x10(toks[5]).is_some() {
-                    match try parse_duration_ns_x10(toks[4], toks[5]) {
-                        .Ok(v) => .Some(v)
-                        .Err(_) => .None
-                    }
-                } else {
-                    .None
-                }
-                out.push(BenchSample {
-                    workload: toks[1].clone(),
-                    median_ns_x10: med,
-                    p95_ns_x10: p95,
-                })
-            }
-            .Err(_) => {}
+        if toks.len() < 4 {
+            fail Error.InvalidInput("malformed BENCH line (expected 'BENCH <workload> <value> <unit>'): '$trimmed'")
         }
+        let med: u64 = parse_duration_ns_x10(toks[2], toks[3])?
+        let p95: Option<u64> = if toks.len() >= 6 && unit_scale_ns_x10(toks[5]).is_some() {
+            .Some(parse_duration_ns_x10(toks[4], toks[5])?)
+        } else {
+            .None
+        }
+        out.push(BenchSample {
+            workload: toks[1].clone(),
+            median_ns_x10: med,
+            p95_ns_x10: p95,
+        })
     }
     out
 }
 
 /// Dispatches stdout parsing according to `fmt` (`Auto` tries `BENCH ...` lines first, then `blood bench`).
-pub fn parse_bench_output(stdout: str, fmt: OutputFormat) -> Vec<BenchSample> {
+pub fn parse_bench_output(stdout: str, fmt: OutputFormat) -> Vec<BenchSample> fails { Error } {
     match fmt {
-        .Lines => parse_bench_lines(stdout)
+        .Lines => parse_bench_lines(stdout)?
         .Blood => parse_blood_bench_output(stdout)
         .Auto => {
-            let line_samples: Vec<BenchSample> = parse_bench_lines(stdout)
+            let line_samples: Vec<BenchSample> = parse_bench_lines(stdout)?
             if !line_samples.is_empty() {
                 return line_samples
             }

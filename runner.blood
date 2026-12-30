@@ -77,35 +77,70 @@ pub fn parse_cmd_spec(raw: str) -> TargetSpec fails { Error } {
 }
 
 /// Aggregates parsed samples across multiple measured runs into a `TargetSummary`.
+/// Requires every run to emit at least one measurement and every workload observed in
+/// run 1 to be present in every subsequent run (no silent workload dropout).
 pub fn aggregate_target_samples(label: str, sample_runs: [Vec<BenchSample>]) -> TargetSummary fails { Error } {
+    if sample_runs.is_empty() {
+        fail Error.CommandFailed("target '$label' produced zero measured runs")
+    }
     let names: Vec<str> = []
     let series: Vec<Vec<u64>> = []
     let single_p95: Vec<Option<u64>> = []
 
-    for run_samples in sample_runs {
-        for s in run_samples {
-            let found: Option<u64> = .None
-            for i in 0..names.len() {
-                if names[i] == s.workload {
-                    found = .Some(i)
-                    break
+    for r_idx in 0..sample_runs.len() {
+        let run_samples: Vec<BenchSample> = sample_runs[r_idx]
+        if run_samples.is_empty() {
+            fail Error.CommandFailed("target '$label' run ${r_idx + 1} produced zero parseable benchmark samples")
+        }
+        if r_idx == 0 {
+            for s in run_samples {
+                let found: Option<u64> = .None
+                for i in 0..names.len() {
+                    if names[i] == s.workload {
+                        found = .Some(i)
+                        break
+                    }
+                }
+                match found {
+                    .Some(idx) => {
+                        series[idx].push(s.median_ns_x10)
+                    }
+                    .None => {
+                        names.push(s.workload.clone())
+                        series.push([s.median_ns_x10])
+                        single_p95.push(s.p95_ns_x10)
+                    }
                 }
             }
-            match found {
-                .Some(idx) => {
-                    series[idx].push(s.median_ns_x10)
+        } else {
+            let seen: Vec<bool> = Vec.with_capacity(names.len())
+            for _ in 0..names.len() {
+                seen.push(false)
+            }
+            for s in run_samples {
+                let found: Option<u64> = .None
+                for i in 0..names.len() {
+                    if names[i] == s.workload {
+                        found = .Some(i)
+                        break
+                    }
                 }
-                .None => {
-                    names.push(s.workload.clone())
-                    series.push([s.median_ns_x10])
-                    single_p95.push(s.p95_ns_x10)
+                match found {
+                    .Some(idx) => {
+                        series[idx].push(s.median_ns_x10)
+                        seen[idx] = true
+                    }
+                    .None => {
+                        fail Error.CommandFailed("target '$label' unexpected workload '${s.workload}' in run ${r_idx + 1}")
+                    }
+                }
+            }
+            for i in 0..names.len() {
+                if !seen[i] {
+                    fail Error.CommandFailed("target '$label' workload '${names[i]}' missing in run ${r_idx + 1}")
                 }
             }
         }
-    }
-
-    if names.is_empty() {
-        fail Error.CommandFailed("target '$label' produced zero parseable benchmark samples")
     }
 
     let workloads: Vec<WorkloadResult> = Vec.with_capacity(names.len())
@@ -116,6 +151,8 @@ pub fn aggregate_target_samples(label: str, sample_runs: [Vec<BenchSample>]) -> 
                 .Some(p) => {
                     if p > st.median_ns {
                         st.p95_ns = p
+                        st.p99_ns = p
+                        st.max_ns = p
                     }
                 }
                 .None => {}
@@ -319,7 +356,7 @@ pub fn execute_run(
         let sample_runs: Vec<Vec<BenchSample>> = Vec.with_capacity(cfg.runs)
         for _ in 0..cfg.runs {
             let stdout: str = run_single_invocation(target, cfg.timeout_secs)?
-            sample_runs.push(parse_bench_output(stdout, target.format))
+            sample_runs.push(parse_bench_output(stdout, target.format)?)
         }
         summaries.push(aggregate_target_samples(target.label, sample_runs)?)
     }
@@ -366,6 +403,6 @@ pub fn execute_run(
         }
     }
 
-    let exit_code: u8 = if has_regressions(rep.regressions) { 1u8 } else { 0u8 }
+    let exit_code: u8 = if should_fail_regression_gate(rep) { 1u8 } else { 0u8 }
     (rep, exit_code)
 }

@@ -9,6 +9,7 @@ priv const MAX_U64: u64 = 18_446_744_073_709_551_615
 pub enum Error {
     EmptySamples
     InvalidInput(str)
+    InvalidBaseline(str)
     InvalidArgs(str)
     Io(str)
     CommandFailed(str)
@@ -19,6 +20,7 @@ pub fn format_error(e: Error) -> str {
     match e {
         .EmptySamples => "cannot compute statistics over an empty sample set"
         .InvalidInput(msg) => msg.clone()
+        .InvalidBaseline(msg) => msg.clone()
         .InvalidArgs(msg) => msg.clone()
         .Io(msg) => msg.clone()
         .CommandFailed(msg) => msg.clone()
@@ -49,6 +51,7 @@ pub enum RegressionVerdict {
     Improved
     Noise
     Regressed
+    Missing
 }
 
 /// Human-readable label for a `RegressionVerdict`.
@@ -58,6 +61,7 @@ pub fn verdict_name(v: RegressionVerdict) -> str {
         .Improved => "improved"
         .Noise => "noise"
         .Regressed => "regressed"
+        .Missing => "missing"
     }
 }
 
