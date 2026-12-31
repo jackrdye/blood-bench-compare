@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.28-dc2626?style=flat-square" alt="Blood 0.0.28" /></a>
   <img src="https://img.shields.io/badge/caps-%5B.Fs%2C%20.Process%2C%20.Env%2C%20.Stdio%5D-30363d?style=flat-square" alt="caps: [.Fs, .Process, .Env, .Stdio]" />
   <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-92.06%25-238636?style=flat-square" alt="Mutation kill rate 92.06%" /></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
@@ -26,7 +26,7 @@
 </p>
 
 > [!WARNING]
-> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: Cross-Language Table + Fail-Closed Regression Gate
 
@@ -126,9 +126,9 @@ target rust lines ./target/release/rust_bench
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test/fuzz; baseline mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
-| **Capability Isolation** | CLI: `[.Fs, .Process, .Env, .Stdio]` (zero `.Net`, zero `.Scheduler`; `.Env` is required by Blood `0.0.26` solely to read CLI arguments) · `stats.blood`, `parser.blood`, `report.blood`: **`needs {}`** |
+| **Capability Isolation** | CLI: `[.Fs, .Process, .Env, .Stdio]` (zero `.Net`, zero `.Scheduler`; `.Env` is required by Blood `0.0.28` solely to read CLI arguments) · `stats.blood`, `parser.blood`, `report.blood`: **`needs {}`** |
 | **Checks & Lint** | `blood check --all-errors` (`ok: check`) · `blood lint` with `{"lexicon": true}` (**`0` lint findings**) |
 | **Test & Sanitizer Matrix** | 6/6 pass across VM (`--engine vm`), Native `-O3` (`--release --engine native`), `--release --guard=underflow`, and `--release --asan` |
 | **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,032** structured cases, **84** corpus entries, **1,597** edges) |
@@ -139,7 +139,7 @@ target rust lines ./target/release/rust_bench
 ## Architecture & Pure Core
 
 - **`stats.blood` (`needs {}`, zero floats):** Exact 128-bit unsigned integer arithmetic (`U128`), `compute_stats` (`SampleStats { count, min_ns, p25_ns, median_ns, p75_ns, p95_ns, p99_ns, max_ns, iqr_ns, mean_ns }`), `ratio_x100` / `ratio_opt_x100`, `delta_bps`, `check_regression` (`Pass`, `Improved`, `Noise`, `Regressed`, `Missing`), `format_ns`, `format_ns_x10`, and `parse_pct_bps`.
-- **`parser.blood` (`needs {}`):** Strict ANSI-safe parser for real Blood `0.0.26` `blood bench` tables (header detection anchored to leading `name` + `median`, requiring numeric `median` and `p95` columns in header-unit mode to reject diagnostic lines, plus inline-unit rows with commas and `ns`/`us`/`µs`/`ms`/`s`), strict `BENCH <workload> <value> <unit>` lines (failing immediately on malformed values or units), and declarative `bench.conf` files.
+- **`parser.blood` (`needs {}`):** Strict ANSI-safe parser for real Blood `0.0.28` `blood bench` tables (header detection anchored to leading `name` + `median`, requiring numeric `median` and `p95` columns in header-unit mode to reject diagnostic lines, plus inline-unit rows with commas and `ns`/`us`/`µs`/`ms`/`s`), strict `BENCH <workload> <value> <unit>` lines (failing immediately on malformed values or units), and declarative `bench.conf` files.
 - **`report.blood` (`needs {}`):** Honest Markdown comparison & fail-closed regression table renderer (emitting explicit `missing` verdicts for any absent baseline `(target, workload)` and failing closed when zero baseline workloads match) with mandatory **Methodology & Caveats**, deterministic UTF-8 JSON serializer (`render_json`), and zero-dependency recursive-descent baseline JSON parser (`parse_baseline_json`) enforcing strict `SampleStats` distribution invariants (`Error.InvalidBaseline`).
 - **`runner.blood` + `main.blood` (thin CLI):** Executes warmups and measured runs via `/bin/sh -c` with explicit `timeout_ns`, aggregates multi-run medians while requiring full workload consistency across every measured run, writes JSON/baseline files, and returns deterministic fail-closed CI exit codes.
 
